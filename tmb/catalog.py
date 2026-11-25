@@ -47,14 +47,24 @@ class Catalog:
     @classmethod
     def load(cls, root: Path):
         catalog = cls()
-        for front in sorted(root.rglob('* лицо.png')):
+        # Discover from any side so a removed front cannot hide an orphan set.
+        fronts = set()
+        for asset in root.rglob('*'):
+            if not asset.is_file():
+                continue
+            for suffix in (' лицо.png', ' оборот.png', ' лицо.mp3'):
+                if asset.name.endswith(suffix):
+                    fronts.add(asset.with_name(asset.name.removesuffix(suffix) + ' лицо.png'))
+                    break
+        for front in sorted(fronts):
             stem = front.name.removesuffix(' лицо.png')
             relative = front.relative_to(root)
             expansion, category = relative.parts[:2]
             back = front.with_name(stem + ' оборот.png')
             audio = front.with_name(stem + ' лицо.mp3')
-            if not back.is_file() or not audio.is_file():
-                raise ValueError(f'Неполный комплект карты: {relative}')
+            missing = [path.name for path in (front, back, audio) if not path.is_file()]
+            if missing:
+                raise ValueError(f'Неполный комплект карты в Data: {relative}. Не найдены: {", ".join(missing)}')
             card_id = uuid5(NAMESPACE_URL, relative.with_name(stem).as_posix()).hex
             card = Card(card_id, stem, expansion, front, back, audio)
             catalog.cards[card_id] = card

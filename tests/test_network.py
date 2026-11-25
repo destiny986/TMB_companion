@@ -26,3 +26,13 @@ def test_no_network_does_not_offer_loopback_as_join_address():
     info = connection_info(8000, [])
     assert info['addresses'] == []
     assert info['local_url'] == 'http://127.0.0.1:8000/'
+
+
+def test_preferred_gateway_uses_effective_route_metric():
+    from tmb.network import connection_info
+    info = connection_info(8000,[
+        {'name':'Ethernet','ip':'192.168.1.2','gateway':True,'metric':100},
+        {'name':'WiFi','ip':'192.168.2.2','gateway':True,'metric':25},
+    ])
+    assert info['addresses'][0]['ip'] == '192.168.2.2'
+    assert len(info['addresses']) == 2

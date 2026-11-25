@@ -40,6 +40,7 @@ class ActionCommand(CommandMeta):
 def create_app(data_dir: Path, db_path: Path, port=8000, adapters_provider=None):
     catalog = Catalog.load(data_dir)
     service = Service(db_path, Engine(catalog))
+    service.engine.validate_saved(service.read_internal()['game'])
     app = FastAPI(title='TMB Companion', docs_url=None, redoc_url=None, openapi_url=None)
     app.state.service = service
     lock = asyncio.Lock()
@@ -128,7 +129,7 @@ def create_app(data_dir: Path, db_path: Path, port=8000, adapters_provider=None)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            with suppress(RuntimeError):
+            with suppress(RuntimeError, WebSocketDisconnect):
                 await ws.close()
 
     @app.get('/media/{card_id}/{side}')

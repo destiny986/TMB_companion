@@ -9,10 +9,14 @@ def discover_adapters():
     adapters = []
     if sys.platform == 'win32':
         script = ("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                  "$routes=@(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue); "
                   "@(Get-NetIPConfiguration | Where-Object { $_.NetAdapter.Status -eq 'Up' } | "
-                  "ForEach-Object { $cfg=$_; foreach($addr in $_.IPv4Address) { "
+                  "ForEach-Object { $cfg=$_; "
+                  "$metric=($routes | Where-Object InterfaceIndex -eq $cfg.InterfaceIndex | "
+                  "ForEach-Object { $_.RouteMetric + $_.InterfaceMetric } | Measure-Object -Minimum).Minimum; "
+                  "foreach($addr in $_.IPv4Address) { "
                   "[pscustomobject]@{name=$cfg.InterfaceAlias;ip=$addr.IPAddress;"
-                  "gateway=[bool]$cfg.IPv4DefaultGateway} } }) | ConvertTo-Json -Compress")
+                  "gateway=[bool]$cfg.IPv4DefaultGateway;metric=if($null -ne $metric){[int]$metric}else{2147483647}} } }) | ConvertTo-Json -Compress")
         try:
             result = subprocess.run(['powershell.exe', '-NoProfile', '-Command', script],
                                     capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
@@ -34,7 +38,7 @@ def discover_adapters():
 
 def connection_info(port, adapters):
     addresses, seen = [], set()
-    for adapter in sorted(adapters, key=lambda a: not a.get('gateway', False)):
+    for adapter in sorted(adapters, key=lambda a: (not a.get('gateway', False), a.get('metric', 2147483647))):
         try:
             ip = ipaddress.IPv4Address(adapter['ip'])
         except (ValueError, KeyError):

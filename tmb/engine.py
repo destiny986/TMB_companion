@@ -105,3 +105,19 @@ class Engine:
                 'card': card(state['current']['card_id'])}, 'remaining_count': len(state['deck']),
                 'history': [{'card': card(h['card_id']), 'day': h['day'], 'status': h['status']} for h in state['history']],
                 'special_cards': [{'card': card(c), 'available': c in available} for c in self.catalog.specials]}
+
+    def validate_saved(self, state):
+        if state is None:
+            return
+        try:
+            refs = {state['current']['card_id'], *state['deck'], *state['seen'],
+                    *state['planned'].values(), *state['added_specials'],
+                    *(entry['card_id'] for entry in state['history'])}
+            if state['tyrant_id'] not in self.catalog.tyrants:
+                raise ValueError('Неизвестный тиран в сохранении.')
+        except (KeyError, TypeError) as exc:
+            raise ValueError('Сохранение повреждено. Восстановите резервную копию файла SQLite.') from exc
+        missing = refs - self.catalog.cards.keys()
+        if missing:
+            raise ValueError('В Data отсутствуют карты сохраненной партии: ' + ', '.join(sorted(missing)) +
+                             '. Восстановите исходные файлы Data; сохранение не изменено.')

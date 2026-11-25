@@ -93,6 +93,17 @@ function uuid() {
 function capture() {
   return {expected_revision:snapshot.revision, game_id:snapshot.game?.id || null};
 }
+function retryBrokenMedia() {
+  const card = snapshot?.game?.current.card;
+  if (!card) return;
+  for (const side of ['front','back']) {
+    const image = $(`#card-${side}`);
+    if (image.complete && !image.naturalWidth && image.getAttribute('src')) {
+      image.src = `${card[side]}?retry=${Date.now()}`;
+    }
+  }
+  if (audio.error) { audio.src = `${card.audio}?retry=${Date.now()}`; audio.load(); }
+}
 async function command(kind, payload = {}, expected = capture()) {
   if (busy || !connected) return false;
   busy = true; updateControls();
@@ -121,7 +132,12 @@ async function command(kind, payload = {}, expected = capture()) {
 function connect() {
   socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
   socket.onmessage = event => {
-    try { applyState(JSON.parse(event.data)); connected = true; retry = 700; updateControls(); }
+    try {
+      const reconnecting = !connected;
+      applyState(JSON.parse(event.data));
+      if (reconnecting) retryBrokenMedia();
+      connected = true; retry = 700; updateControls();
+    }
     catch { toast('Не удалось прочитать состояние игры.'); }
   };
   socket.onclose = () => {

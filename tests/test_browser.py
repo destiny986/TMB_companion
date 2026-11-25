@@ -15,11 +15,12 @@ pytestmark = pytest.mark.browser
 
 
 @pytest.fixture
-def browser_app(tmp_path):
+def browser_app(tmp_path, request):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port = sock.getsockname()[1]
     log = (tmp_path / 'server.log').open('w',encoding='utf-8')
+    request.node.server_log = tmp_path / 'server.log'
     process = subprocess.Popen([sys.executable, str(ROOT / 'main.py'), '--port', str(port),
                                 '--db',str(tmp_path / 'game.sqlite3'),'--no-browser'],
                                cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
@@ -153,3 +154,41 @@ def test_audio_is_local_restarts_and_stale_confirmation_is_dismissed(browser_app
     expect(a.locator('#day-value')).to_have_text('3')
     expect(a.locator('#modal')).not_to_be_visible()
     a.close(); b.close()
+
+
+def test_reconnect_retries_failed_image_without_resetting_healthy_flip(browser_app):
+    base,browser = browser_app
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    requests=[]
+    def face_request(route):
+        requests.append(route.request.url)
+        if len(requests) == 1:
+            route.abort('internetdisconnected')
+        else:
+            route.continue_()
+    page.route('**/media/*/front*',face_request)
+    start_game(page,base)
+    page.wait_for_function("document.querySelector('#card-front').complete && !!document.querySelector('#card-front').src && !document.querySelector('#card-front').naturalWidth")
+    page.evaluate('wslist[0].close()')
+    page.wait_for_function("wslist.length>1 && document.querySelector('#connection-dot').classList.contains('online')")
+    page.wait_for_function("document.querySelector('#card-front').naturalWidth > 0",timeout=5000)
+    assert len(requests) >= 2
+    page.locator('#current-card').click()
+    page.evaluate('wslist[wslist.length-1].close()')
+    page.wait_for_function("wslist.length>2 && document.querySelector('#connection-dot').classList.contains('online')")
+    expect(page.locator('#current-card')).to_have_class('flip-card flipped')
+    page.close()
+
+
+def test_normal_websocket_close_does_not_report_server_error(browser_app,request):
+    base,browser = browser_app
+    page = browser.new_page()
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    start_game(page,base)
+    page.evaluate('wslist[0].close()')
+    page.wait_for_function("wslist.length>1 && document.querySelector('#connection-dot').classList.contains('online')")
+    # Verify the real ASGI server's log, after it has processed the disconnect.
+    assert 'Exception in ASGI application' not in request.node.server_log.read_text(encoding='utf-8',errors='replace')
+    page.close()
