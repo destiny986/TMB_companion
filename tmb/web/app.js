@@ -1,0 +1,254 @@
+const $ = (selector) => document.querySelector(selector);
+const paths = {
+  qr:'M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M19 15h2v6h-6v-2',
+  reset:'M4 10a8 8 0 1 1 1 8 M4 4v6h6',
+  cards:'M6 5l12-2 3 16-12 2z M6 8H3v13h4',
+  arrow:'M4 12h16 M14 6l6 6-6 6',
+  shuffle:'M3 6h3c5 0 7 12 12 12h3 M17 14l4 4-4 4 M3 18h3c2 0 4-2 5-5 M14 8c1-1 2-2 4-2h3 M17 2l4 4-4 4',
+  history:'M4 8a9 9 0 1 1-1 8 M4 3v5h5 M12 7v6l4 2',
+  flip:'M5 5h14v14H5z M1 12h4 M19 12h4 M8 2l-3 3 3 3 M16 16l3 3-3 3',
+  play:'M9 5l11 7-11 7z', stop:'M7 7h10v10H7z',
+  replace:'M4 7h15 M15 3l4 4-4 4 M20 17H5 M9 13l-4 4 4 4',
+};
+function icon(name) {
+  const node = document.createElement('span'); node.className = 'icon';
+  node.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.cards}"/></svg>`;
+  return node;
+}
+document.querySelectorAll('[data-icon]').forEach(node => node.replaceChildren(icon(node.dataset.icon).firstChild));
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+let snapshot = null, connected = false, busy = false, selectedTyrant = null;
+let occurrence = null, socket = null, retry = 700, toastTimer;
+const audio = $('#narration');
+const dialog = $('#modal');
+const statuses = {played:'Разыграна',returned:'Возвращена',replaced:'Заменена'};
+
+function toast(message) {
+  $('#toast').textContent = message; $('#toast').hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 6500);
+}
+function updateControls() {
+  const disabled = !connected || busy || !snapshot;
+  document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
+  $('#special-button').disabled = disabled;
+  $('#create-button').disabled = disabled || !selectedTyrant;
+  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled);
+  $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
+  $('#connection-dot').classList.toggle('online', connected);
+}
+function stopAudio() {
+  audio.pause(); audio.currentTime = 0; updateAudio();
+}
+function updateAudio() {
+  const playing = !audio.paused && !audio.ended;
+  $('#audio-button').classList.toggle('playing', playing);
+  $('#audio-button').replaceChildren(icon(playing ? 'stop' : 'play'));
+  $('#audio-button').setAttribute('aria-label', playing ? 'Остановить озвучку' : 'Воспроизвести озвучку');
+  $('#audio-label').textContent = playing ? 'Остановить озвучку' : 'Озвучка встречи';
+}
+function applyState(next) {
+  if (snapshot && next.revision <= snapshot.revision) return;
+  const oldGame = snapshot?.game?.id;
+  snapshot = next;
+  const game = snapshot.game;
+  if (oldGame && oldGame !== game?.id) dialog.close();
+  $('#setup').hidden = !!game; $('#game').hidden = !game; $('#reset-button').hidden = !game;
+  const route = game ? '/game' : '/';
+  if (location.pathname !== route) history.replaceState(null, '', route);
+  if (game) {
+    $('#tyrant-name').textContent = game.tyrant.name;
+    $('#day-value').textContent = game.day;
+    $('#day-target').textContent = '/ ' + game.tyrant.days;
+    $('#progress-value').textContent = game.progress;
+    $('#progress-target').textContent = '/ ' + game.tyrant.progress;
+    $('#day-value').classList.toggle('danger', game.day >= game.tyrant.days);
+    $('#progress-value').classList.toggle('success', game.progress >= game.tyrant.progress);
+    $('#deck-count').textContent = game.remaining_count;
+    $('#history-count').textContent = game.history.length ? `Записей: ${game.history.length}` : 'Пока нет записей';
+    if (occurrence !== game.current.instance_id) {
+      stopAudio(); occurrence = game.current.instance_id;
+      $('#current-card').classList.remove('flipped'); $('#current-card').setAttribute('aria-pressed', 'false');
+      $('#card-front').src = game.current.card.front; $('#card-back').src = game.current.card.back;
+      $('#card-front').alt = game.current.card.name + ' — лицевая сторона';
+      $('#card-back').alt = game.current.card.name + ' — оборот';
+      $('#card-title').textContent = `${game.current.card.name} · ${game.current.card.expansion}`;
+      audio.src = game.current.card.audio;
+    }
+  } else { stopAudio(); occurrence = null; }
+  updateControls();
+}
+function uuid() {
+  if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
+  const bytes = new Uint8Array(16); crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128;
+  const h = Array.from(bytes, b => b.toString(16).padStart(2,'0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+function capture() {
+  return {expected_revision:snapshot.revision, game_id:snapshot.game?.id || null};
+}
+async function command(kind, payload = {}, expected = capture()) {
+  if (busy || !connected) return false;
+  busy = true; updateControls();
+  try {
+    const body = {...expected, action_id:uuid()};
+    if (kind === 'create') body.tyrant_id = payload.tyrant_id;
+    else { body.kind = kind; body.payload = payload; }
+    const response = await fetch(kind === 'create' ? '/api/game' : '/api/actions', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+      signal:AbortSignal.timeout(12000),
+    });
+    const result = await response.json();
+    if (!response.ok) {
+      if (result.state) applyState(result.state);
+      if (response.status === 409) dialog.close();
+      toast(typeof result.detail === 'string' ? result.detail : 'Проверьте введенные данные.');
+      return false;
+    }
+    applyState(result); return true;
+  } catch {
+    toast('Нет ответа от сервера. Состояние будет обновлено после подключения; не повторяйте действие, пока не проверите экран.');
+    try { const response = await fetch('/api/state'); if (response.ok) applyState(await response.json()); } catch { /* reconnect owns recovery */ }
+    return false;
+  } finally { busy = false; updateControls(); }
+}
+function connect() {
+  socket = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+  socket.onmessage = event => {
+    try { applyState(JSON.parse(event.data)); connected = true; retry = 700; updateControls(); }
+    catch { toast('Не удалось прочитать состояние игры.'); }
+  };
+  socket.onclose = () => {
+    connected = false; updateControls();
+    setTimeout(connect, retry); retry = Math.min(retry * 1.7, 10000);
+  };
+  socket.onerror = () => socket.close();
+}
+setInterval(() => { if (socket?.readyState === WebSocket.OPEN) socket.send('ping'); },20000);
+
+function openModal(title, wide = false) {
+  $('#modal-title').textContent = title; $('#modal-content').replaceChildren(); $('#modal-actions').replaceChildren();
+  dialog.classList.toggle('history-view', wide);
+  if (!dialog.open) dialog.showModal();
+}
+function modalButton(text, handler, primary = false, mutation = false) {
+  const button = el('button', 'button ' + (primary ? 'primary' : 'secondary'), text);
+  if (mutation) button.dataset.mutation = 'true';
+  button.onclick = handler; $('#modal-actions').append(button); updateControls(); return button;
+}
+function confirmAction(title, description, kind) {
+  const expected = capture();
+  openModal(title); $('#modal-content').append(el('p','dialog-copy',description));
+  modalButton('Отмена', () => dialog.close());
+  modalButton('Подтвердить', async () => { if (await command(kind, {}, expected)) dialog.close(); }, true, true);
+}
+$('#modal-close').onclick = () => dialog.close();
+dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+$('#next-button').onclick = () => confirmAction('Следующая встреча', 'Текущая карта попадет в историю. День увеличится на 1, и откроется новая встреча.', 'next');
+$('#return-button').onclick = () => confirmAction('Замешать встречу назад', 'Текущая карта вернется в основную колоду, которая будет перемешана. День увеличится на 1. Возвращенная карта может выпасть снова.', 'return');
+$('#replace-button').onclick = () => confirmAction('Заменить встречу', 'Текущая карта будет сброшена и заменена другой. День останется прежним.', 'replace');
+$('#reset-button').onclick = () => confirmAction('Начать новую игру', 'Текущая партия и ее история будут сброшены для всех участников. Вы вернетесь к выбору тирана.', 'reset');
+document.querySelectorAll('[data-counter]').forEach(button => button.onclick = () => command('counter', {counter:button.dataset.counter,delta:Number(button.dataset.delta)}));
+$('#current-card').onclick = () => {
+  const flipped = $('#current-card').classList.toggle('flipped');
+  $('#current-card').setAttribute('aria-pressed', String(flipped));
+};
+$('#audio-button').onclick = async () => {
+  if (!audio.paused) stopAudio();
+  else { audio.currentTime = 0; try { await audio.play(); updateAudio(); } catch { toast('Не удалось воспроизвести озвучку. Проверьте звук и подключение.'); } }
+};
+audio.onended = updateAudio; audio.onpause = updateAudio; audio.onplay = updateAudio;
+audio.onerror = () => { if (snapshot?.game) { updateAudio(); toast('Аудиофайл недоступен. Остальные функции игры работают.'); } };
+for (const side of ['front','back']) $(`#card-${side}`).onerror = () => toast('Не удалось загрузить изображение карты. Проверьте подключение к ПК.');
+
+$('#special-button').onclick = () => {
+  if (!snapshot?.game) return;
+  const expected = capture(); openModal('Особые карты');
+  $('#modal-content').append(el('p','muted','Выберите карты, которые игра предписывает замешать в основную колоду.'));
+  snapshot.game.special_cards.forEach(({card,available}) => {
+    const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id; check.disabled = !available;
+    const text = el('span',null,card.name); text.append(el('small',null,card.expansion + (available ? '' : ' · уже добавлена или использована')));
+    label.append(check,text); $('#modal-content').append(label);
+  });
+  modalButton('Замешать выбранные', async () => {
+    const ids = [...$('#modal-content').querySelectorAll('input:checked')].map(c => c.value);
+    if (!ids.length) { toast('Сначала выберите хотя бы одну карту.'); return; }
+    if (await command('add_specials', {card_ids:ids}, expected)) dialog.close();
+  },true,true);
+};
+function showHistory() {
+  if (!snapshot?.game) return;
+  openModal('История встреч');
+  if (!snapshot.game.history.length) $('#modal-content').append(el('p','muted','Здесь появятся разыгранные, замененные и возвращенные встречи.'));
+  [...snapshot.game.history].reverse().forEach(item => {
+    const row = el('button','history-row');
+    const text = el('span','history-text',item.card.name); text.append(el('small',null,item.card.expansion));
+    row.append(el('span','history-day',`День ${item.day}`),text,el('span','history-status',statuses[item.status]));
+    row.onclick = () => {
+      openModal(item.card.name,true);
+      const back = el('button','back-link','← К списку встреч'); back.onclick = showHistory;
+      const viewer = el('button','flip-card'); viewer.id = 'history-card'; viewer.setAttribute('aria-label','Перевернуть карту из истории');
+      const inner = el('span','flip-inner');
+      ['front','back'].forEach(side => { const image = el('img','card-face' + (side === 'back' ? ' card-back' : '')); image.src=item.card[side]; image.alt=item.card.name + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image); });
+      viewer.append(inner); viewer.onclick = () => viewer.classList.toggle('flipped');
+      $('#modal-content').append(back,viewer,el('p','join-help',item.card.expansion + ' · Нажмите на карту для переворота'));
+    };
+    $('#modal-content').append(row);
+  });
+}
+$('#history-button').onclick = showHistory;
+$('#join-button').onclick = async () => {
+  openModal('Подключить устройство');
+  const content = $('#modal-content'); const loading = el('p','muted','Определяем адрес локальной сети…'); content.append(loading);
+  try {
+    const response = await fetch('/api/connection'); if (!response.ok) throw new Error();
+    const info = await response.json(); if (!dialog.open || $('#modal-title').textContent !== 'Подключить устройство') return;
+    content.replaceChildren();
+    if (!info.addresses.length) { content.append(el('p','dialog-copy','Локальный сетевой адрес не найден. Подключите ПК к сети и перезапустите приложение.')); return; }
+    const select = el('select'); select.setAttribute('aria-label','Сетевой адрес');
+    info.addresses.forEach(address => { const option = el('option',null,`${address.name} · ${address.ip}`); option.value=address.ip; select.append(option); });
+    const qr = el('img','join-qr'); qr.id = 'join-qr'; qr.alt = 'QR-код подключения к игре';
+    const addressRow = el('div','join-address'); const address = el('input'); address.id = 'join-url'; address.readOnly = true; address.setAttribute('aria-label','Адрес подключения');
+    const copy = el('button','button secondary','Копировать');
+    copy.onclick = async () => {
+      try { if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(address.value);
+        else { address.select(); if (!document.execCommand('copy')) throw new Error(); }
+        toast('Адрес скопирован.');
+      } catch { address.select(); toast('Выделите и скопируйте адрес вручную.'); }
+    };
+    addressRow.append(address,copy);
+    const update = () => { const selected = info.addresses.find(a => a.ip === select.value); address.value=selected.url; qr.src='/api/connection/qr?ip=' + encodeURIComponent(selected.ip); };
+    select.onchange = update; update();
+    content.append(el('p','dialog-copy','Откройте камеру телефона и отсканируйте QR-код.'),select,qr,addressRow,el('p','join-help','Устройства должны быть в одной локальной сети. ПК должен оставаться включенным.'));
+  } catch { loading.textContent = 'Не удалось получить адрес. Проверьте подключение к серверу.'; }
+};
+
+async function loadTyrants() {
+  try {
+    const response = await fetch('/api/tyrants'); if (!response.ok) throw new Error();
+    const tyrants = await response.json(); $('#tyrant-list').replaceChildren();
+    tyrants.forEach(tyrant => {
+      const button = el('button','tyrant-option'); button.setAttribute('aria-pressed','false');
+      const description = el('span','tyrant-description'); description.append(el('span','tyrant-name',tyrant.name));
+      const stats = el('span','tyrant-stats');
+      const days = el('span',null,'Дней: '); days.append(el('b',null,tyrant.days));
+      const progress = el('span',null,'Прогресс: '); progress.append(el('b',null,tyrant.progress));
+      stats.append(days,progress); description.append(stats);
+      button.append(el('span','tyrant-initial',tyrant.name[0]),description,el('span','selection-dot'));
+      button.onclick = () => {
+        selectedTyrant = tyrant.id;
+        document.querySelectorAll('.tyrant-option').forEach(b => { b.classList.remove('selected'); b.setAttribute('aria-pressed','false'); });
+        button.classList.add('selected'); button.setAttribute('aria-pressed','true'); updateControls();
+      };
+      $('#tyrant-list').append(button);
+    });
+  } catch { toast('Не удалось загрузить тиранов. Повторяем подключение…'); setTimeout(loadTyrants,4000); }
+}
+$('#create-button').onclick = () => command('create',{tyrant_id:selectedTyrant});
+updateControls(); loadTyrants(); connect();

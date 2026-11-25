@@ -1,0 +1,107 @@
+"""Game rules. Every transition works on a copy, so refusals are atomic."""
+from copy import deepcopy
+import random
+from uuid import uuid4
+
+from .catalog import Catalog
+
+
+class DomainError(ValueError):
+    pass
+
+
+class Engine:
+    def __init__(self, catalog: Catalog, rng=None):
+        self.catalog = catalog
+        self.rng = rng or random.SystemRandom()
+
+    def new(self, tyrant_id: str) -> dict:
+        tyrant = self.catalog.tyrants.get(tyrant_id)
+        if not tyrant:
+            raise DomainError('Выберите тирана из списка.')
+        deck = self.rng.sample(self.catalog.cooperative, tyrant.days - 3)
+        deck += self.catalog.tyrant_cards[tyrant_id]
+        self.rng.shuffle(deck)
+        state = {'id': str(uuid4()), 'tyrant_id': tyrant_id, 'day': 1, 'progress': 0,
+                 'planned': {str(day): self.rng.choice(pool) for day, pool in self.catalog.starting.items()},
+                 'deck': deck, 'seen': [], 'added_specials': [], 'history': [], 'current': None}
+        self._show(state, state['planned']['1'])
+        return state
+
+    def _available(self, state, pool):
+        return [c for c in pool if c not in state['seen'] and c not in state['deck']]
+
+    def _show(self, state, card_id):
+        state['current'] = {'card_id': card_id, 'instance_id': str(uuid4())}
+        if card_id not in state['seen']:
+            state['seen'].append(card_id)
+
+    def _draw(self, state):
+        day = state['day']
+        if day <= 3:
+            pool = self._available(state, self.catalog.starting[day])
+            if not pool:
+                raise DomainError(f'Не осталось новых карт дня {day}. Измените день или начните новую игру.')
+            planned = state['planned'][str(day)]
+            card = planned if planned in pool else self.rng.choice(pool)
+        else:
+            if not state['deck']:
+                raise DomainError('Колода закончилась. Добавьте доступную особую карту или начните новую игру.')
+            card = state['deck'].pop(0)
+        self._show(state, card)
+
+    def apply(self, original: dict, kind: str, payload: dict) -> dict:
+        state = deepcopy(original)
+        if kind == 'counter':
+            counter, delta = payload.get('counter'), payload.get('delta')
+            if counter not in ('day', 'progress') or type(delta) is not int or delta not in (-1, 1):
+                raise DomainError('Счетчик изменяется на +1 или −1.')
+            state[counter] = max(1 if counter == 'day' else 0, state[counter] + delta)
+        elif kind == 'add_specials':
+            cards = payload.get('card_ids')
+            if not isinstance(cards, list) or not cards or any(not isinstance(c, str) for c in cards):
+                raise DomainError('Выберите дополнительные карты.')
+            available = set(self._available(state, self.catalog.specials)) - set(state['added_specials'])
+            if len(cards) != len(set(cards)) or not set(cards) <= available:
+                raise DomainError('Одна из выбранных карт уже добавлена или недоступна.')
+            state['deck'].extend(cards)
+            state['added_specials'].extend(cards)
+            self.rng.shuffle(state['deck'])
+        elif kind in ('next', 'return', 'replace'):
+            current = state['current']['card_id']
+            state['history'].append({'card_id': current, 'day': state['day'],
+                                     'status': {'next': 'played', 'return': 'returned', 'replace': 'replaced'}[kind]})
+            if kind == 'return':
+                state['deck'].append(current)
+                self.rng.shuffle(state['deck'])
+            if kind != 'replace':
+                state['day'] += 1
+                self._draw(state)
+            elif state['day'] <= 3:
+                pool = self._available(state, self.catalog.starting[state['day']])
+                if not pool:
+                    raise DomainError('Все карты этого стартового дня уже показывались.')
+                self._show(state, self.rng.choice(pool))
+            else:
+                pool = self._available(state, self.catalog.cooperative)
+                if not pool:
+                    raise DomainError('Не осталось новых кооперативных встреч для замены.')
+                state['deck'].append(self.rng.choice(pool))
+                self.rng.shuffle(state['deck'])
+                self._draw(state)
+        else:
+            raise DomainError('Неизвестное действие.')
+        return state
+
+    def public(self, state):
+        if state is None:
+            return None
+        card = lambda card_id: self.catalog.cards[card_id].public()
+        tyrant = self.catalog.tyrants[state['tyrant_id']]
+        available = set(self._available(state, self.catalog.specials)) - set(state['added_specials'])
+        return {'id': state['id'], 'tyrant': {'id': tyrant.id, 'name': tyrant.name,
+                'days': tyrant.days, 'progress': tyrant.progress}, 'day': state['day'],
+                'progress': state['progress'], 'current': {'instance_id': state['current']['instance_id'],
+                'card': card(state['current']['card_id'])}, 'remaining_count': len(state['deck']),
+                'history': [{'card': card(h['card_id']), 'day': h['day'], 'status': h['status']} for h in state['history']],
+                'special_cards': [{'card': card(c), 'available': c in available} for c in self.catalog.specials]}
