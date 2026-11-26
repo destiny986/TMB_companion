@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const paths = {
-  qr:'M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M19 15h2v6h-6v-2',
+  qr:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M6 6h1v1H6z M17 6h1v1h-1z M6 17h1v1H6z M14 14h3v3h-3z M20 14h1v3 M14 20v1h3 M20 20h1v1h-1z',
   reset:'M4 10a8 8 0 1 1 1 8 M4 4v6h6',
   cards:'M6 5l12-2 3 16-12 2z M6 8H3v13h4',
   arrow:'M4 12h16 M14 6l6 6-6 6',
@@ -189,7 +189,9 @@ $('#special-button').onclick = () => {
   $('#modal-content').append(el('p','muted','Выберите карты, которые игра предписывает замешать в основную колоду.'));
   snapshot.game.special_cards.forEach(({card,available}) => {
     const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id; check.disabled = !available;
-    const text = el('span',null,card.name); text.append(el('small',null,card.expansion + (available ? '' : ' · уже добавлена или использована')));
+    const text = el('span',null,card.game_name || card.name);
+    const detail = card.expansion + (card.game_name ? ` · ${card.name}` : '');
+    text.append(el('small',null,detail + (available ? '' : ' · уже добавлена или использована')));
     label.append(check,text); $('#modal-content').append(label);
   });
   modalButton('Замешать выбранные', async () => {
@@ -245,6 +247,11 @@ $('#join-button').onclick = async () => {
   } catch { loading.textContent = 'Не удалось получить адрес. Проверьте подключение к серверу.'; }
 };
 
+const tyrantPortraits = {
+  marrow:'marrow', duster:'daster', goblin:'goblin_king', drellen:'drellen',
+  mulmesh:'malmesh', gendricks:'gendriks', nom:'nom',
+};
+
 async function loadTyrants() {
   try {
     const response = await fetch('/api/tyrants'); if (!response.ok) throw new Error();
@@ -256,7 +263,10 @@ async function loadTyrants() {
       const days = el('span',null,'Дней: '); days.append(el('b',null,tyrant.days));
       const progress = el('span',null,'Прогресс: '); progress.append(el('b',null,tyrant.progress));
       stats.append(days,progress); description.append(stats);
-      button.append(el('span','tyrant-initial',tyrant.name[0]),description,el('span','selection-dot'));
+      const portrait = el('img','tyrant-portrait');
+      portrait.src = `/system/${tyrantPortraits[tyrant.id]}.png`;
+      portrait.alt = ''; portrait.width = 96; portrait.height = 96;
+      button.append(portrait,description,el('span','selection-dot'));
       button.onclick = () => {
         selectedTyrant = tyrant.id;
         document.querySelectorAll('.tyrant-option').forEach(b => { b.classList.remove('selected'); b.setAttribute('aria-pressed','false'); });

@@ -33,6 +33,14 @@ def test_persistence_routes_and_private_deck(app, tmp_path):
         assert client.get('/', follow_redirects=False).status_code == 307
         assert state['game']['day'] == 1
         assert 'deck' not in state['game'] and 'seen' not in state['game']
+        assert state['game']['current']['card']['game_name'] is None
+        assert {(entry['card']['expansion'], entry['card']['name']): entry['card']['game_name']
+                for entry in state['game']['special_cards']} == {
+            ('База', 'Особая 4'): 'Охота на охотников',
+            ('База', 'Особая 5'): 'Эбонитовая дверь',
+            ('База', 'Особая 6'): 'Молнорские торговцы',
+            ('40 дней Дейлора', 'Особая 1'): 'Грядёт заварушка',
+        }
         hidden = app.state.service.read_internal()['game']['deck'][:]
     from tmb.app import create_app
     with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3',adapters_provider=lambda: [])) as client:

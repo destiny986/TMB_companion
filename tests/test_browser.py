@@ -112,14 +112,32 @@ def test_mobile_qr_special_cards_and_request_failure(browser_app, tmp_path):
     assert '127.0.0.1' not in page.locator('#join-url').input_value()
     page.get_by_role('button',name='Закрыть окно').click()
     page.get_by_role('button',name='Добавить особые карты').click()
+    for width in (1440, 390):
+        page.set_viewport_size({'width':width, 'height':844})
+        for title, detail in (
+            ('Охота на охотников', 'База · Особая 4'),
+            ('Эбонитовая дверь', 'База · Особая 5'),
+            ('Молнорские торговцы', 'База · Особая 6'),
+            ('Грядёт заварушка', '40 дней Дейлора · Особая 1'),
+        ):
+            row = page.locator('.special-row').filter(has_text=title)
+            expect(row).to_be_visible()
+            assert row.locator('span').evaluate('(node) => node.firstChild.textContent') == title
+            expect(row.locator('small')).to_have_text(detail)
+        assert page.locator('#modal').evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        page.screenshot(path=str(ARTIFACTS / f'special-cards-{width}.png'),full_page=True)
     checks = page.locator('#modal-content input[type=checkbox]')
     assert checks.count() == 4
     assert all(not c.is_checked() for c in checks.all())
+    selected_title = page.locator('.special-row span').first.evaluate('(node) => node.firstChild.textContent')
     checks.first.check()
     page.get_by_role('button',name='Замешать выбранные').click()
     expect(page.locator('#modal')).not_to_be_visible()
     page.get_by_role('button',name='Добавить особые карты').click()
     assert page.locator('#modal-content input[type=checkbox]:disabled').count() == 1
+    selected_row = page.locator('.special-row').filter(has_text=selected_title)
+    expect(selected_row.locator('input')).to_be_disabled()
+    expect(selected_row.locator('small')).to_contain_text('уже добавлена или использована')
     page.get_by_role('button',name='Закрыть окно').click()
     page.route('**/api/actions',lambda route: route.fulfill(status=503,json={'detail':'Сохранение недоступно'}))
     page.get_by_role('button',name='Увеличить прогресс').click()

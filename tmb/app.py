@@ -166,4 +166,5 @@ def create_app(data_dir: Path, db_path: Path, port=8000, adapters_provider=None)
         return Response(status_code=204)
 
     app.mount('/static', StaticFiles(directory=WEB, check_dir=False), name='static')
+    app.mount('/system', StaticFiles(directory=data_dir / 'system', check_dir=False), name='system')
     return app

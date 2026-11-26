@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass
+import json
 from pathlib import Path
 import re
 from uuid import NAMESPACE_URL, uuid5
@@ -28,9 +29,10 @@ class Card:
     front: Path
     back: Path
     audio: Path
+    game_name: str | None = None
 
     def public(self):
-        return {'id': self.id, 'name': self.name, 'expansion': self.expansion,
+        return {'id': self.id, 'name': self.name, 'game_name': self.game_name, 'expansion': self.expansion,
                 'front': f'/media/{self.id}/front', 'back': f'/media/{self.id}/back',
                 'audio': f'/media/{self.id}/audio'}
 
@@ -47,6 +49,7 @@ class Catalog:
     @classmethod
     def load(cls, root: Path):
         catalog = cls()
+        names = json.loads(Path(__file__).with_name('card_names.json').read_text(encoding='utf-8'))
         # Discover from any side so a removed front cannot hide an orphan set.
         fronts = set()
         for asset in root.rglob('*'):
@@ -65,8 +68,9 @@ class Catalog:
             missing = [path.name for path in (front, back, audio) if not path.is_file()]
             if missing:
                 raise ValueError(f'Неполный комплект карты в Data: {relative}. Не найдены: {", ".join(missing)}')
-            card_id = uuid5(NAMESPACE_URL, relative.with_name(stem).as_posix()).hex
-            card = Card(card_id, stem, expansion, front, back, audio)
+            card_path = relative.with_name(stem).as_posix()
+            card_id = uuid5(NAMESPACE_URL, card_path).hex
+            card = Card(card_id, stem, expansion, front, back, audio, names.get(card_path))
             catalog.cards[card_id] = card
             if category == 'Кооперативные Встречи':
                 catalog.cooperative.append(card_id)
