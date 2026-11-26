@@ -36,6 +36,26 @@ const audio = $('#narration');
 const dialog = $('#modal');
 const statuses = {played:'Разыграна',returned:'Возвращена',replaced:'Заменена'};
 
+// Some iPad browsers keep the flip layer at its old painted size after rotation.
+// Rebuild that layer after layout settles, without replacing images or flipping it.
+const currentCard = $('#current-card');
+let cardPaintSize = null, cardPaintFrame;
+new ResizeObserver(([entry]) => {
+  const {width, height} = entry.contentRect;
+  if (!width || !height) { cardPaintSize = null; return; }
+  const previous = cardPaintSize;
+  cardPaintSize = {width, height};
+  if (!previous || (previous.width === width && previous.height === height)) return;
+  cancelAnimationFrame(cardPaintFrame);
+  cardPaintFrame = requestAnimationFrame(() => {
+    if ($('#game').hidden) return;
+    const inner = currentCard.querySelector('.flip-inner');
+    inner.style.display = 'none';
+    void inner.offsetWidth;
+    inner.style.removeProperty('display');
+  });
+}).observe(currentCard);
+
 function toast(message) {
   $('#toast').textContent = message; $('#toast').hidden = false;
   if (dialog.open) {

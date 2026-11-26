@@ -1,4 +1,5 @@
 """Real browser acceptance tests. Run with: python -m pytest -m browser."""
+import base64
 import json
 import socket
 import subprocess
@@ -40,10 +41,15 @@ def browser_app(tmp_path, request):
         else:
             pytest.fail('Server did not start')
         with sync_playwright() as p:
-            try:
-                browser = p.chromium.launch(channel='msedge',headless=True)
-            except Exception:
-                browser = p.chromium.launch(headless=True)
+            if getattr(request, 'param', 'chromium') == 'webkit':
+                if not Path(p.webkit.executable_path).is_file():
+                    pytest.skip('Install Safari engine: python -m playwright install webkit')
+                browser = p.webkit.launch(headless=True)
+            else:
+                try:
+                    browser = p.chromium.launch(channel='msedge',headless=True)
+                except Exception:
+                    browser = p.chromium.launch(headless=True)
             yield base, browser
             browser.close()
     finally:
@@ -58,6 +64,188 @@ def start_game(page, base):
     page.get_by_role('button',name='Начать приключение').click()
     expect(page.locator('#day-value')).to_have_text('1')
     expect(page.locator('#connection-status')).to_have_text('В сети')
+
+
+def assert_card_pixels_match(page, actual, expected):
+    if actual == expected:
+        return
+    difference = page.evaluate('''async sources => {
+        const pixels = async source => {
+            const img = new Image(); img.src = 'data:image/png;base64,' + source;
+            await img.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = img.width; canvas.height = img.height;
+            const context = canvas.getContext('2d'); context.drawImage(img, 0, 0);
+            return {width: img.width, height: img.height,
+                data: context.getImageData(0, 0, img.width, img.height).data};
+        };
+        const [a, b] = await Promise.all(sources.map(pixels));
+        if (a.width !== b.width || a.height !== b.height) return 255;
+        let maximum = 0;
+        for (let i = 0; i < a.data.length; i++) {
+            maximum = Math.max(maximum, Math.abs(a.data[i] - b.data[i]));
+        }
+        return maximum;
+    }''', [base64.b64encode(png).decode() for png in (actual, expected)])
+    # Compositing a rotated back can round individual color channels by 1/255.
+    assert difference <= 1, f'Card rendering differs by {difference}/255'
+
+
+def test_wide_layout_enlarges_card_and_keeps_controls_in_view(browser_app):
+    base, browser = browser_app
+    page = browser.new_page()
+    start_game(page, base)
+    page.wait_for_function('document.querySelector("#card-front").naturalWidth > 0')
+    controls = ('.adventure-line', '.left-tools', '.counters', '.audio-tools',
+                '.encounter-actions', '.card-caption', '.topbar', 'footer')
+    ARTIFACTS.mkdir(exist_ok=True)
+    for width, height in ((1001, 768), (1024, 768), (1280, 720),
+                          (1366, 768), (1536, 864), (1920, 1080)):
+        page.set_viewport_size({'width': width, 'height': height})
+        assert page.evaluate('document.documentElement.scrollHeight <= innerHeight'), (width, height)
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth'), (width, height)
+        card = page.locator('#current-card').bounding_box()
+        ratio = page.locator('#card-front').evaluate('(img) => img.naturalWidth / img.naturalHeight')
+        image_width = min(card['width'], card['height'] * ratio)
+        previous_width = min(420, max(340, min(height * .51, 600)) * ratio)
+        assert image_width > previous_width * 1.05, (width, height, image_width, previous_width)
+        for selector in controls:
+            box = page.locator(selector).bounding_box()
+            assert box and box['x'] >= 0 and box['y'] >= 0, selector
+            assert box['x'] + box['width'] <= width + 1, selector
+            assert box['y'] + box['height'] <= height + 1, selector
+        actions = page.locator('.encounter-actions .button')
+        boxes = [button.bounding_box() for button in actions.all()]
+        assert max(box['width'] for box in boxes) - min(box['width'] for box in boxes) < 1
+        assert max(box['height'] for box in boxes) - min(box['height'] for box in boxes) < 1
+        counters = page.locator('.counters').bounding_box()
+        audio = page.locator('.audio-tools').bounding_box()
+        left = page.locator('.left-tools').bounding_box()
+        assert left['x'] + left['width'] <= card['x']
+        assert counters['x'] >= card['x'] + card['width'] - 1
+        assert counters['y'] + counters['height'] <= audio['y']
+        assert audio['y'] + audio['height'] <= boxes[0]['y']
+        page.screenshot(path=str(ARTIFACTS / f'wide-{width}x{height}.png'), animations='disabled')
+    page.set_viewport_size({'width': 1001, 'height': 500})
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.locator('#replace-button').scroll_into_view_if_needed()
+    expect(page.locator('#replace-button')).to_be_in_viewport()
+    page.locator('#replace-button').click()
+    expect(page.locator('#modal')).to_be_visible()
+    page.close()
+
+
+def test_layout_switches_between_mobile_and_wide_at_1001(browser_app):
+    base, browser = browser_app
+    page = browser.new_page()
+    start_game(page, base)
+    for width in (1001, 1000, 900, 768, 721, 720, 390, 320, 1001):
+        page.set_viewport_size({'width': width, 'height': 844})
+        assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        card = page.locator('#current-card').bounding_box()
+        counters = page.locator('.counters').bounding_box()
+        actions = page.locator('.encounter-actions').bounding_box()
+        if width >= 1001:
+            expect(page.locator('.deck-note')).to_be_visible()
+            assert counters['x'] >= card['x'] + card['width'] - 1
+        else:
+            expect(page.locator('.deck-note')).to_be_hidden()
+            assert counters['y'] + counters['height'] <= card['y']
+            assert actions['y'] >= card['y'] + card['height']
+            special = page.locator('#special-button').bounding_box()
+            history = page.locator('#history-button').bounding_box()
+            audio = page.locator('.audio-tools').bounding_box()
+            assert special['y'] == history['y']
+            assert history['y'] + history['height'] <= card['y']
+            assert card['y'] + card['height'] <= audio['y']
+            assert audio['y'] + audio['height'] <= actions['y']
+    page.close()
+
+
+def test_wide_card_flip_does_not_introduce_page_scroll(browser_app):
+    base, browser = browser_app
+    page = browser.new_page(viewport={'width': 1920, 'height': 1080})
+    page.emulate_media(reduced_motion='no-preference')
+    start_game(page, base)
+    page.wait_for_function('document.querySelector("#card-back").naturalWidth > 0')
+    for _ in range(2):
+        page.locator('#current-card').click()
+        overflow = page.evaluate('''async () => {
+            const frames = [];
+            const start = performance.now();
+            while (performance.now() - start < 800) {
+                await new Promise(requestAnimationFrame);
+                if (document.documentElement.scrollHeight > innerHeight ||
+                    document.documentElement.scrollWidth > innerWidth) {
+                    frames.push([document.documentElement.scrollWidth,
+                                 document.documentElement.scrollHeight]);
+                }
+            }
+            return frames;
+        }''')
+        assert not overflow, overflow
+    page.close()
+
+
+@pytest.mark.parametrize('browser_app', ['chromium', 'webkit'], indirect=True)
+def test_tablet_rotation_matches_fresh_card_layout(browser_app):
+    base, browser = browser_app
+    device = {'is_mobile': True, 'has_touch': True, 'device_scale_factor': 2}
+    page = browser.new_page(viewport={'width': 820, 'height': 1180}, **device)
+    start_game(page, base)
+    ARTIFACTS.mkdir(exist_ok=True)
+    for portrait, landscape in (((820, 1180), (1180, 820)),
+                                ((768, 1024), (1024, 768)),
+                                ((834, 1194), (1194, 834))):
+        page.set_viewport_size({'width': portrait[0], 'height': portrait[1]})
+        expect(page.locator('.deck-note')).to_be_hidden()
+        page.evaluate('''() => new Promise(resolve =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)))''')
+        page.set_viewport_size({'width': landscape[0], 'height': landscape[1]})
+        fresh = browser.new_page(viewport={'width': landscape[0], 'height': landscape[1]}, **device)
+        fresh.goto(base)
+        for target in (page, fresh):
+            expect(target.locator('.deck-note')).to_be_visible()
+            target.wait_for_function('''() => ['#card-front', '#card-back', '.brand-logo']
+                .every(selector => {const img = document.querySelector(selector);
+                    return img.complete && img.naturalWidth > 0;})''')
+            target.evaluate('document.fonts.ready')
+            target.evaluate('window.scrollTo(0, 0)')
+        for selector in ('#current-card', '.flip-inner', '#card-front', '#card-back'):
+            rotated = page.locator(selector).bounding_box()
+            initial = fresh.locator(selector).bounding_box()
+            assert rotated['width'] == pytest.approx(initial['width'], abs=1), (landscape, selector)
+            assert rotated['height'] == pytest.approx(initial['height'], abs=1), (landscape, selector)
+        engine = browser.browser_type.name
+        rotated_image = page.locator('#current-card').screenshot(
+            path=str(ARTIFACTS / f'rotation-{engine}-{landscape[0]}.png'), animations='disabled')
+        fresh_image = fresh.locator('#current-card').screenshot(animations='disabled')
+        assert_card_pixels_match(page, rotated_image, fresh_image)
+        # Resizing must also repaint the back without resetting the local flip.
+        for target in (page, fresh):
+            target.locator('#current-card').click()
+            target.wait_for_function('''document.querySelector('.flip-inner')
+                .getAnimations().every(animation => animation.playState === 'finished')''')
+        state = page.request.get(base + '/api/state').json()
+        sources = page.locator('#current-card img').evaluate_all('(images) => images.map(img => img.src)')
+        page.set_viewport_size({'width': portrait[0], 'height': portrait[1]})
+        page.evaluate('''() => new Promise(resolve =>
+            requestAnimationFrame(() => requestAnimationFrame(resolve)))''')
+        page.set_viewport_size({'width': landscape[0], 'height': landscape[1]})
+        expect(page.locator('#current-card')).to_have_attribute('aria-pressed', 'true')
+        expect(page.locator('#current-card')).to_have_class('flip-card flipped')
+        rotated_back = page.locator('#current-card').screenshot(
+            path=str(ARTIFACTS / f'rotation-back-{engine}-{landscape[0]}.png'), animations='disabled')
+        fresh_back = fresh.locator('#current-card').screenshot(
+            path=str(ARTIFACTS / f'fresh-back-{engine}-{landscape[0]}.png'), animations='disabled')
+        assert_card_pixels_match(page, rotated_back, fresh_back)
+        assert page.locator('#current-card img').evaluate_all('(images) => images.map(img => img.src)') == sources
+        assert page.request.get(base + '/api/state').json() == state
+        page.locator('#current-card').click()
+        page.wait_for_function('''document.querySelector('.flip-inner')
+            .getAnimations().every(animation => animation.playState === 'finished')''')
+        fresh.close()
+    page.close()
 
 
 def test_shared_game_local_flip_history_confirmations_and_reset(browser_app):
