@@ -1,5 +1,6 @@
 from pathlib import Path
 import copy
+import json
 import random
 
 import pytest
@@ -23,6 +24,10 @@ def test_real_catalog_has_complete_unique_cards(engine):
     assert len(c.tyrant_cards['drellen']) == 2
     assert all(card.front.is_file() and card.back.is_file() and card.audio.is_file()
                for card in c.cards.values())
+    names = json.loads((ROOT / 'tmb' / 'card_names.json').read_text(encoding='utf-8'))
+    assert set(names) == {card.front.relative_to(ROOT / 'Data').as_posix().removesuffix(' лицо.png')
+                          for card in c.cards.values()}
+    assert all(isinstance(card.game_name, str) and card.game_name.strip() for card in c.cards.values())
 
 
 @pytest.mark.parametrize('tyrant,days,progress,main_size', [

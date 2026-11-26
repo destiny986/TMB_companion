@@ -1,4 +1,5 @@
 """Real browser acceptance tests. Run with: python -m pytest -m browser."""
+import json
 import socket
 import subprocess
 import sys
@@ -145,6 +146,64 @@ def test_mobile_qr_special_cards_and_request_failure(browser_app, tmp_path):
     expect(page.locator('#progress-value')).to_have_text('0')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.screenshot(path=str(ARTIFACTS / 'mobile.png'),full_page=True)
+    page.close()
+
+
+def test_history_titles_metadata_statuses_and_fallback(browser_app):
+    base,browser = browser_app
+    page = browser.new_page(viewport={'width':1440,'height':1000})
+    page.set_default_timeout(8000)
+    start_game(page,base)
+    for button in ('Следующая встреча', 'Замешать назад', 'Заменить встречу'):
+        page.get_by_role('button',name=button,exact=False).click()
+        page.get_by_role('button',name='Подтвердить',exact=True).click()
+        expect(page.locator('#modal')).not_to_be_visible()
+    state = page.request.get(base + '/api/state').json()
+    history = state['game']['history']
+    assert {entry['status'] for entry in history} == {'played', 'returned', 'replaced'}
+    # A long title from the real catalog also exercises narrow-screen wrapping.
+    assert all(entry['card']['game_name'] for entry in history)
+    from tmb.catalog import Catalog
+    catalog = Catalog.load(ROOT / 'Data')
+    history[0]['card'] = next(card for card in catalog.cards.values()
+                              if card.expansion == 'База' and card.name == 'Кооп 14').public()
+    # Serve a complete snapshot at the websocket boundary for controlled display cases.
+    page.route_web_socket('**/ws',lambda ws: ws.send(json.dumps(state)))
+    page.reload()
+    expect(page.locator('#connection-status')).to_have_text('В сети')
+    statuses = {'played':'Разыграна', 'returned':'Возвращена', 'replaced':'Заменена'}
+    ARTIFACTS.mkdir(exist_ok=True)
+    for width in (1440, 390):
+        page.set_viewport_size({'width':width, 'height':1000})
+        page.get_by_role('button',name='История встреч',exact=False).click()
+        for index, item in enumerate(reversed(history)):
+            row = page.locator('.history-row').nth(index)
+            card = item['card']
+            detail = f"{card['expansion']} · {card['name']}"
+            assert row.locator('.history-text').evaluate('(node) => node.firstChild.textContent') == card['game_name']
+            expect(row.locator('small')).to_have_text(detail)
+            expect(row.locator('.history-day')).to_have_text(f"День {item['day']}")
+            expect(row.locator('.history-status')).to_have_text(statuses[item['status']])
+            row.click()
+            expect(page.locator('#modal-title')).to_have_text(card['game_name'])
+            expect(page.locator('#history-card img').first).to_have_attribute('alt',card['game_name'] + ' — лицо')
+            expect(page.locator('#modal-content .join-help')).to_contain_text(detail)
+            page.locator('#history-card').click()
+            expect(page.locator('#history-card')).to_have_class('flip-card flipped')
+            page.get_by_role('button',name='← К списку встреч',exact=True).click()
+        assert page.locator('#modal').evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        page.screenshot(path=str(ARTIFACTS / f'history-titles-{width}.png'),full_page=True)
+        page.get_by_role('button',name='Закрыть окно').click()
+    history[-1]['card']['game_name'] = None
+    page.reload()
+    expect(page.locator('#connection-status')).to_have_text('В сети')
+    page.get_by_role('button',name='История встреч',exact=False).click()
+    row = page.locator('.history-row').first
+    fallback_card = history[-1]['card']
+    assert row.locator('.history-text').evaluate('(node) => node.firstChild.textContent') == fallback_card['name']
+    expect(row.locator('small')).to_have_text(fallback_card['expansion'])
+    row.click()
+    expect(page.locator('#modal-title')).to_have_text(fallback_card['name'])
     page.close()
 
 

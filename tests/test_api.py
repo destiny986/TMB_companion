@@ -33,7 +33,7 @@ def test_persistence_routes_and_private_deck(app, tmp_path):
         assert client.get('/', follow_redirects=False).status_code == 307
         assert state['game']['day'] == 1
         assert 'deck' not in state['game'] and 'seen' not in state['game']
-        assert state['game']['current']['card']['game_name'] is None
+        assert state['game']['current']['card']['game_name']
         assert {(entry['card']['expansion'], entry['card']['name']): entry['card']['game_name']
                 for entry in state['game']['special_cards']} == {
             ('База', 'Особая 4'): 'Охота на охотников',

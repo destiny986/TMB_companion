@@ -22,6 +22,12 @@ function el(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+function cardInfo(card) {
+  return {
+    title: card.game_name || card.name,
+    detail: card.expansion + (card.game_name ? ` · ${card.name}` : ''),
+  };
+}
 
 let snapshot = null, connected = false, busy = false, selectedTyrant = null;
 let occurrence = null, socket = null, retry = 700, toastTimer;
@@ -189,8 +195,8 @@ $('#special-button').onclick = () => {
   $('#modal-content').append(el('p','muted','Выберите карты, которые игра предписывает замешать в основную колоду.'));
   snapshot.game.special_cards.forEach(({card,available}) => {
     const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id; check.disabled = !available;
-    const text = el('span',null,card.game_name || card.name);
-    const detail = card.expansion + (card.game_name ? ` · ${card.name}` : '');
+    const {title,detail} = cardInfo(card);
+    const text = el('span',null,title);
     text.append(el('small',null,detail + (available ? '' : ' · уже добавлена или использована')));
     label.append(check,text); $('#modal-content').append(label);
   });
@@ -206,16 +212,17 @@ function showHistory() {
   if (!snapshot.game.history.length) $('#modal-content').append(el('p','muted','Здесь появятся разыгранные, замененные и возвращенные встречи.'));
   [...snapshot.game.history].reverse().forEach(item => {
     const row = el('button','history-row');
-    const text = el('span','history-text',item.card.name); text.append(el('small',null,item.card.expansion));
+    const {title,detail} = cardInfo(item.card);
+    const text = el('span','history-text',title); text.append(el('small',null,detail));
     row.append(el('span','history-day',`День ${item.day}`),text,el('span','history-status',statuses[item.status]));
     row.onclick = () => {
-      openModal(item.card.name,true);
+      openModal(title,true);
       const back = el('button','back-link','← К списку встреч'); back.onclick = showHistory;
       const viewer = el('button','flip-card'); viewer.id = 'history-card'; viewer.setAttribute('aria-label','Перевернуть карту из истории');
       const inner = el('span','flip-inner');
-      ['front','back'].forEach(side => { const image = el('img','card-face' + (side === 'back' ? ' card-back' : '')); image.src=item.card[side]; image.alt=item.card.name + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image); });
+      ['front','back'].forEach(side => { const image = el('img','card-face' + (side === 'back' ? ' card-back' : '')); image.src=item.card[side]; image.alt=title + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image); });
       viewer.append(inner); viewer.onclick = () => viewer.classList.toggle('flipped');
-      $('#modal-content').append(back,viewer,el('p','join-help',item.card.expansion + ' · Нажмите на карту для переворота'));
+      $('#modal-content').append(back,viewer,el('p','join-help',detail + ' · Нажмите на карту для переворота'));
     };
     $('#modal-content').append(row);
   });
