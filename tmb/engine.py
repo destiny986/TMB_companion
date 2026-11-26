@@ -31,6 +31,12 @@ class Engine:
     def _available(self, state, pool):
         return [c for c in pool if c not in state['seen'] and c not in state['deck']]
 
+    def _special_options(self, state):
+        added = set(state['added_specials'])
+        available = set(self._available(state, self.catalog.specials)) - added
+        removable = (set(self.catalog.specials) & added & set(state['deck'])) - set(state['seen'])
+        return available, removable
+
     def _show(self, state, card_id):
         state['current'] = {'card_id': card_id, 'instance_id': str(uuid4())}
         if card_id not in state['seen']:
@@ -61,11 +67,26 @@ class Engine:
             cards = payload.get('card_ids')
             if not isinstance(cards, list) or not cards or any(not isinstance(c, str) for c in cards):
                 raise DomainError('Выберите дополнительные карты.')
-            available = set(self._available(state, self.catalog.specials)) - set(state['added_specials'])
+            available, _ = self._special_options(state)
             if len(cards) != len(set(cards)) or not set(cards) <= available:
                 raise DomainError('Одна из выбранных карт уже добавлена или недоступна.')
             state['deck'].extend(cards)
             state['added_specials'].extend(cards)
+            self.rng.shuffle(state['deck'])
+        elif kind == 'update_specials':
+            additions, removals = payload.get('add_card_ids'), payload.get('remove_card_ids')
+            if any(not isinstance(cards, list) or any(not isinstance(c, str) for c in cards)
+                   for cards in (additions, removals)):
+                raise DomainError('Передайте списки добавляемых и убираемых особых карт.')
+            add, remove = set(additions), set(removals)
+            if not (add or remove):
+                raise DomainError('Сначала измените выбор особых карт.')
+            available, removable = self._special_options(state)
+            if (len(additions) != len(add) or len(removals) != len(remove) or add & remove
+                    or not add <= available or not remove <= removable):
+                raise DomainError('Одна из выбранных особых карт недоступна для добавления или удаления.')
+            state['deck'] = [c for c in state['deck'] if c not in remove] + additions
+            state['added_specials'] = [c for c in state['added_specials'] if c not in remove] + additions
             self.rng.shuffle(state['deck'])
         elif kind in ('next', 'return', 'replace'):
             current = state['current']['card_id']
@@ -98,13 +119,15 @@ class Engine:
             return None
         card = lambda card_id: self.catalog.cards[card_id].public()
         tyrant = self.catalog.tyrants[state['tyrant_id']]
-        available = set(self._available(state, self.catalog.specials)) - set(state['added_specials'])
+        available, removable = self._special_options(state)
         return {'id': state['id'], 'tyrant': {'id': tyrant.id, 'name': tyrant.name,
                 'days': tyrant.days, 'progress': tyrant.progress}, 'day': state['day'],
                 'progress': state['progress'], 'current': {'instance_id': state['current']['instance_id'],
                 'card': card(state['current']['card_id'])}, 'remaining_count': len(state['deck']),
                 'history': [{'card': card(h['card_id']), 'day': h['day'], 'status': h['status']} for h in state['history']],
-                'special_cards': [{'card': card(c), 'available': c in available} for c in self.catalog.specials]}
+                'special_cards': [{'card': card(c), 'available': c in available,
+                                  'added': c in state['added_specials'], 'removable': c in removable}
+                                 for c in self.catalog.specials]}
 
     def validate_saved(self, state):
         if state is None:

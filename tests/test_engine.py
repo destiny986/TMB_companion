@@ -125,3 +125,92 @@ def test_counter_bounds_and_revisit_starting_day(engine):
     state = engine.apply(state,'replace',{})
     assert state['current']['card_id'] in engine.catalog.starting[1]
     assert state['current']['card_id'] != first
+
+
+def special_flags(engine, state, card_id):
+    return next(item for item in engine.public(state)['special_cards']
+                if item['card']['id'] == card_id)
+
+
+def test_specials_update_removes_readds_and_shuffles_only_remaining_deck(engine, monkeypatch):
+    state = engine.new('drellen')
+    first, second = engine.catalog.specials[:2]
+    state = engine.apply(state, 'add_specials', {'card_ids': [first]})
+    flags = special_flags(engine, state, first)
+    assert flags['added'] and flags['removable'] and not flags['available']
+    before = copy.deepcopy(state)
+    shuffles = []
+    monkeypatch.setattr(engine.rng, 'shuffle', lambda deck: shuffles.append(deck[:]))
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [second], 'remove_card_ids': [first]})
+    assert shuffles == [[c for c in before['deck'] if c != first] + [second]]
+    assert state['added_specials'] == [second]
+    assert first not in state['deck'] and state['deck'].count(second) == 1
+    assert {k: v for k, v in state.items() if k not in ('deck', 'added_specials')} == {
+        k: v for k, v in before.items() if k not in ('deck', 'added_specials')}
+    assert before['deck'].count(first) == 1  # apply does not mutate its input
+    flags = special_flags(engine, state, first)
+    assert flags['available'] and not flags['added'] and not flags['removable']
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [first], 'remove_card_ids': [second]})
+    assert state['deck'].count(first) == 1 and state['added_specials'] == [first]
+    state['deck'] = [first]
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [], 'remove_card_ids': [first]})
+    assert state['deck'] == [] and state['added_specials'] == []
+    assert shuffles[-1] == []
+
+
+@pytest.mark.parametrize('phase', ['current', 'played', 'replaced', 'returned'])
+def test_specials_update_cannot_remove_shown_cards(engine, phase):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    special = engine.catalog.specials[0]
+    state = engine.apply(state, 'add_specials', {'card_ids': [special]})
+    state['deck'].remove(special)
+    state['day'] = 4
+    engine._show(state, special)
+    if phase != 'current':
+        state = engine.apply(state, {'played': 'next', 'replaced': 'replace',
+                                    'returned': 'return'}[phase], {})
+    before = copy.deepcopy(state)
+    flags = special_flags(engine, state, special)
+    assert flags['added'] and not flags['available'] and not flags['removable']
+    with pytest.raises(DomainError):
+        engine.apply(state, 'update_specials',
+                     {'add_card_ids': [engine.catalog.specials[1]], 'remove_card_ids': [special]})
+    assert state == before
+
+
+@pytest.mark.parametrize('payload', [
+    {}, {'add_card_ids': [], 'remove_card_ids': []},
+    {'add_card_ids': None, 'remove_card_ids': []},
+    {'add_card_ids': [], 'remove_card_ids': 'special'},
+    {'add_card_ids': [1], 'remove_card_ids': []},
+    {'add_card_ids': [], 'remove_card_ids': [[]]},
+    {'add_card_ids': ['unknown'], 'remove_card_ids': []},
+    {'add_card_ids': [], 'remove_card_ids': ['unknown']},
+])
+def test_specials_update_invalid_payload_is_atomic(engine, payload, monkeypatch):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    before = copy.deepcopy(state)
+    shuffles = []
+    monkeypatch.setattr(engine.rng, 'shuffle', lambda deck: shuffles.append(deck[:]))
+    with pytest.raises(DomainError):
+        engine.apply(state, 'update_specials', payload)
+    assert state == before and shuffles == []
+
+
+def test_specials_update_rejects_duplicates_overlap_and_unavailable_cards(engine):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    first, second = engine.catalog.specials[:2]
+    state = engine.apply(state, 'add_specials', {'card_ids': [first]})
+    before = copy.deepcopy(state)
+    for add, remove in [([second, second], []), ([], [first, first]),
+                        ([first], [first]), ([first], []), ([], [second]),
+                        ([second], [state['deck'][0]])]:
+        with pytest.raises(DomainError):
+            engine.apply(state, 'update_specials', {'add_card_ids': add, 'remove_card_ids': remove})
+        assert state == before

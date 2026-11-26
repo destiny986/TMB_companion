@@ -33,7 +33,7 @@ class CreateCommand(CommandMeta):
 
 
 class ActionCommand(CommandMeta):
-    kind: Literal['counter', 'next', 'return', 'replace', 'add_specials', 'reset']
+    kind: Literal['counter', 'next', 'return', 'replace', 'add_specials', 'update_specials', 'reset']
     payload: dict = Field(default_factory=dict)
 
 

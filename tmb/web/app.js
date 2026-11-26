@@ -5,7 +5,8 @@ const paths = {
   cards:'M6 5l12-2 3 16-12 2z M6 8H3v13h4',
   arrow:'M4 12h16 M14 6l6 6-6 6',
   shuffle:'M3 6h3c5 0 7 12 12 12h3 M17 14l4 4-4 4 M3 18h3c2 0 4-2 5-5 M14 8c1-1 2-2 4-2h3 M17 2l4 4-4 4',
-  history:'M4 8a9 9 0 1 1-1 8 M4 3v5h5 M12 7v6l4 2',
+  special:'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z M12 7l1.5 3 3.3.5-2.4 2.3.6 3.3-3-1.6-3 1.6.6-3.3-2.4-2.3 3.3-.5z',
+  history:'M12 5v16 M12 5C9 3 5 3 2 4v15c3-1 7-1 10 2 3-3 7-3 10-2V4c-3-1-7-1-10 1 M5 8l4 1 M5 12l4 1 M15 9l4-1 M15 13l4-1',
   flip:'M5 5h14v14H5z M1 12h4 M19 12h4 M8 2l-3 3 3 3 M16 16l3 3-3 3',
   play:'M9 5l11 7-11 7z', stop:'M7 7h10v10H7z',
   replace:'M4 7h15 M15 3l4 4-4 4 M20 17H5 M9 13l-4 4 4 4',
@@ -37,6 +38,9 @@ const statuses = {played:'Разыграна',returned:'Возвращена',re
 
 function toast(message) {
   $('#toast').textContent = message; $('#toast').hidden = false;
+  if (dialog.open) {
+    $('#modal-status').textContent = message; $('#modal-status').hidden = false;
+  }
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 6500);
 }
 function updateControls() {
@@ -44,7 +48,7 @@ function updateControls() {
   document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
   $('#special-button').disabled = disabled;
   $('#create-button').disabled = disabled || !selectedTyrant;
-  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled);
+  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true');
   $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
   $('#connection-dot').classList.toggle('online', connected);
 }
@@ -156,6 +160,7 @@ setInterval(() => { if (socket?.readyState === WebSocket.OPEN) socket.send('ping
 
 function openModal(title, wide = false) {
   $('#modal-title').textContent = title; $('#modal-content').replaceChildren(); $('#modal-actions').replaceChildren();
+  $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
   dialog.classList.toggle('history-view', wide);
   if (!dialog.open) dialog.showModal();
 }
@@ -192,19 +197,30 @@ for (const side of ['front','back']) $(`#card-${side}`).onerror = () => toast('�
 $('#special-button').onclick = () => {
   if (!snapshot?.game) return;
   const expected = capture(); openModal('Особые карты');
-  $('#modal-content').append(el('p','muted','Выберите карты, которые игра предписывает замешать в основную колоду.'));
-  snapshot.game.special_cards.forEach(({card,available}) => {
-    const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id; check.disabled = !available;
+  $('#modal-content').append(el('p','muted','Отметьте карты для добавления или снимите галочки, чтобы убрать ещё не показанные карты. После применения основная колода будет перемешана.'));
+  const checks = [];
+  snapshot.game.special_cards.forEach(({card,available,added,removable}) => {
+    const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id;
+    check.defaultChecked = added; check.checked = added; check.disabled = !available && !removable;
+    if (available || removable) check.dataset.mutation = 'true';
+    checks.push(check);
     const {title,detail} = cardInfo(card);
     const text = el('span',null,title);
-    text.append(el('small',null,detail + (available ? '' : ' · уже добавлена или использована')));
+    text.append(el('small',null,detail + (removable ? ' · в колоде' : available ? '' : ' · уже показывалась')));
     label.append(check,text); $('#modal-content').append(label);
   });
-  modalButton('Замешать выбранные', async () => {
-    const ids = [...$('#modal-content').querySelectorAll('input:checked')].map(c => c.value);
-    if (!ids.length) { toast('Сначала выберите хотя бы одну карту.'); return; }
-    if (await command('add_specials', {card_ids:ids}, expected)) dialog.close();
+  const apply = modalButton('Применить', async () => {
+    const additions = checks.filter(c => c.checked && !c.defaultChecked).map(c => c.value);
+    const removals = checks.filter(c => !c.checked && c.defaultChecked).map(c => c.value);
+    if (!additions.length && !removals.length) return;
+    if (await command('update_specials', {add_card_ids:additions, remove_card_ids:removals}, expected)) dialog.close();
   },true,true);
+  const updateDraft = () => {
+    apply.dataset.unchanged = String(!checks.some(c => c.checked !== c.defaultChecked));
+    updateControls();
+  };
+  checks.forEach(check => check.onchange = updateDraft);
+  updateDraft();
 };
 function showHistory() {
   if (!snapshot?.game) return;

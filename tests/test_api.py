@@ -145,3 +145,44 @@ def test_cross_origin_mutation_is_refused(app):
                                headers={'Origin':'http://unrelated.example'})
         assert response.status_code == 403
         assert client.get('/api/state').json() == before
+
+
+def test_special_removal_is_shared_deduplicated_and_durable(app, tmp_path):
+    with TestClient(app) as client, client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
+        a.receive_json(); b.receive_json()
+        state = create(client)
+        assert a.receive_json() == b.receive_json() == state
+        first, second = [item['card']['id'] for item in state['game']['special_cards'][:2]]
+        state = client.post('/api/actions', json={**meta(state), 'kind': 'add_specials',
+                            'payload': {'card_ids': [first]}}).json()
+        assert a.receive_json() == b.receive_json() == state
+        stale = {**meta(state), 'kind': 'update_specials',
+                 'payload': {'add_card_ids': [], 'remove_card_ids': [first]}}
+        command = {**meta(state), 'kind': 'update_specials',
+                   'payload': {'add_card_ids': [second], 'remove_card_ids': [first]}}
+        response = client.post('/api/actions', json=command)
+        assert response.status_code == 200
+        after = response.json()
+        assert a.receive_json() == b.receive_json() == after
+        assert after['revision'] == state['revision'] + 1
+        flags = {item['card']['id']: item for item in after['game']['special_cards']}
+        assert flags[first]['available'] and not flags[first]['added']
+        assert flags[second]['added'] and flags[second]['removable']
+        hidden = app.state.service.read_internal()['game']
+        assert first not in hidden['deck'] and hidden['deck'].count(second) == 1
+        assert client.post('/api/actions', json=command).json() == after
+        conflict = client.post('/api/actions', json=stale)
+        assert conflict.status_code == 409 and conflict.json()['state'] == after
+        invalid = client.post('/api/actions', json={**meta(after), 'kind': 'update_specials',
+                              'payload': {'add_card_ids': [first], 'remove_card_ids': ['unknown']}})
+        assert invalid.status_code == 422
+        assert app.state.service.read_internal()['game'] == hidden
+        assert client.get('/api/state').json() == after
+    from tmb.app import create_app
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3', adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json() == after
+        assert client.app.state.service.read_internal()['game'] == hidden
+        # Legacy additions also work after removal, using the same save schema.
+        response = client.post('/api/actions', json={**meta(after), 'kind': 'add_specials',
+                               'payload': {'card_ids': [first]}})
+        assert response.status_code == 200
