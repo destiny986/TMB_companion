@@ -1,0 +1,139 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def app(tmp_path):
+    from tmb.app import create_app
+    return create_app(ROOT / 'Data', tmp_path / 'game.sqlite3',adapters_provider=lambda: [])
+
+
+def meta(state):
+    return {'action_id':str(uuid4()), 'expected_revision':state['revision'],
+            'game_id':state['game']['id'] if state['game'] else None}
+
+
+def create(client):
+    before = client.get('/api/state').json()
+    response = client.post('/api/game', json={**meta(before), 'tyrant_id':'drellen'})
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_persistence_routes_and_private_deck(app, tmp_path):
+    with TestClient(app) as client:
+        assert client.get('/game', follow_redirects=False).status_code == 307
+        state = create(client)
+        assert client.get('/', follow_redirects=False).status_code == 307
+        assert state['game']['day'] == 1
+        assert 'deck' not in state['game'] and 'seen' not in state['game']
+        hidden = app.state.service.read_internal()['game']['deck'][:]
+    from tmb.app import create_app
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3',adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json() == state
+        assert client.app.state.service.read_internal()['game']['deck'] == hidden
+
+
+def test_two_clients_receive_changes_and_duplicate_is_not_reapplied(app):
+    with TestClient(app) as client, client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
+        assert a.receive_json()['game'] is None
+        assert b.receive_json()['game'] is None
+        state = create(client)
+        assert a.receive_json() == state and b.receive_json() == state
+        command = {**meta(state), 'kind':'next'}
+        response = client.post('/api/actions', json=command)
+        assert response.status_code == 200
+        after = response.json()
+        assert after['game']['day'] == 2
+        assert a.receive_json() == after and b.receive_json() == after
+        assert client.post('/api/actions',json=command).json() == after
+        conflict = client.post('/api/actions',json={**meta(state),'kind':'next'})
+        assert conflict.status_code == 409
+        assert conflict.json()['state'] == after
+
+
+def test_simultaneous_next_only_advances_once(app):
+    with TestClient(app) as client:
+        state = create(client)
+        commands = [{**meta(state), 'kind':'next'} for _ in range(2)]
+        with ThreadPoolExecutor(2) as pool:
+            responses = list(pool.map(lambda c: client.post('/api/actions',json=c), commands))
+        assert sorted(r.status_code for r in responses) == [200,409]
+        assert client.get('/api/state').json()['game']['day'] == 2
+
+
+def test_invalid_actions_no_mutation_and_media(app):
+    with TestClient(app) as client:
+        state = create(client)
+        for payload in ({'counter':'day','delta':True}, {'counter':'day','delta':20}):
+            response = client.post('/api/actions', json={**meta(state),'kind':'counter','payload':payload})
+            assert response.status_code == 422
+        assert client.get('/api/state').json() == state
+        card = state['game']['current']['card']
+        for side, content_type in [('front','image/png'),('back','image/png'),('audio','audio/mpeg')]:
+            response = client.get(card[side], headers={'Range':'bytes=0-31'})
+            assert response.status_code in (200,206)
+            assert response.headers['content-type'].startswith(content_type)
+        assert client.get('/media/not-a-card/front').status_code == 404
+        assert client.post('/api/actions',json={**meta(state),'kind':'reset'}).json()['game'] is None
+
+
+def test_replay_is_durable_and_cannot_target_new_game(app, tmp_path):
+    with TestClient(app) as client:
+        state = create(client)
+        command = {**meta(state),'kind':'next'}
+        after = client.post('/api/actions',json=command).json()
+    from tmb.app import create_app
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3',adapters_provider=lambda: [])) as client:
+        assert client.post('/api/actions',json=command).json() == after
+        reset = client.post('/api/actions',json={**meta(after),'kind':'reset'}).json()
+        newer = create(client)
+        assert newer['revision'] > reset['revision']
+        stale = client.post('/api/actions',json={**meta(after),'kind':'next'})
+        assert stale.status_code == 409
+
+
+def test_reconnect_receives_latest_snapshot(app):
+    with TestClient(app) as client:
+        state = create(client)
+        with client.websocket_connect('/ws') as ws:
+            assert ws.receive_json() == state
+        state = client.post('/api/actions',json={**meta(state),'kind':'next'}).json()
+        with client.websocket_connect('/ws') as ws:
+            assert ws.receive_json() == state
+
+
+def test_save_failure_rolls_back_update_and_receipt(app,monkeypatch):
+    import sqlite3
+    with TestClient(app) as client:
+        state = create(client)
+        original_connect = app.state.service._connect
+        def denying_connection():
+            db = original_connect()
+            db.set_authorizer(lambda operation, table, *args:
+                              sqlite3.SQLITE_DENY if operation == sqlite3.SQLITE_INSERT and table == 'receipts'
+                              else sqlite3.SQLITE_OK)
+            return db
+        monkeypatch.setattr(app.state.service,'_connect',denying_connection)
+        command = {**meta(state),'kind':'next'}
+        assert client.post('/api/actions',json=command).status_code == 503
+        assert client.get('/api/state').json() == state
+        monkeypatch.setattr(app.state.service,'_connect',original_connect)
+        response = client.post('/api/actions',json=command)
+        assert response.status_code == 200
+        assert response.json()['game']['day'] == 2
+
+
+def test_cross_origin_mutation_is_refused(app):
+    with TestClient(app) as client:
+        before = client.get('/api/state').json()
+        response = client.post('/api/game',json={**meta(before),'tyrant_id':'drellen'},
+                               headers={'Origin':'http://unrelated.example'})
+        assert response.status_code == 403
+        assert client.get('/api/state').json() == before

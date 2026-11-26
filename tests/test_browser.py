@@ -1,0 +1,194 @@
+"""Real browser acceptance tests. Run with: python -m pytest -m browser."""
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.request import urlopen
+
+import pytest
+from playwright.sync_api import sync_playwright, expect
+
+ROOT = Path(__file__).resolve().parents[1]
+ARTIFACTS = ROOT / '.browser-artifacts'
+pytestmark = pytest.mark.browser
+
+
+@pytest.fixture
+def browser_app(tmp_path, request):
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1',0))
+        port = sock.getsockname()[1]
+    log = (tmp_path / 'server.log').open('w',encoding='utf-8')
+    request.node.server_log = tmp_path / 'server.log'
+    process = subprocess.Popen([sys.executable, str(ROOT / 'main.py'), '--port', str(port),
+                                '--db',str(tmp_path / 'game.sqlite3'),'--no-browser'],
+                               cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
+    base = f'http://127.0.0.1:{port}'
+    try:
+        for _ in range(120):
+            if process.poll() is not None:
+                log.flush()
+                pytest.fail((tmp_path / 'server.log').read_text(encoding='utf-8'))
+            try:
+                with urlopen(base + '/api/state',timeout=.5):
+                    break
+            except OSError:
+                time.sleep(.1)
+        else:
+            pytest.fail('Server did not start')
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch(channel='msedge',headless=True)
+            except Exception:
+                browser = p.chromium.launch(headless=True)
+            yield base, browser
+            browser.close()
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+        log.close()
+
+
+def start_game(page, base):
+    page.goto(base)
+    page.get_by_role('button',name='Дреллен',exact=False).click()
+    page.get_by_role('button',name='Начать приключение').click()
+    expect(page.locator('#day-value')).to_have_text('1')
+    expect(page.locator('#connection-status')).to_have_text('В сети')
+
+
+def test_shared_game_local_flip_history_confirmations_and_reset(browser_app):
+    base,browser = browser_app
+    a = browser.new_page(viewport={'width':1440,'height':1000})
+    b = browser.new_page()
+    a.set_default_timeout(8000)
+    b.set_default_timeout(8000)
+    errors=[]
+    a.on('pageerror',lambda e: errors.append(str(e)))
+    start_game(a,base)
+    b.goto(base)
+    expect(b.locator('#day-value')).to_have_text('1')
+    a.get_by_role('button',name='Перевернуть текущую карту').click()
+    expect(a.locator('#current-card')).to_have_class('flip-card flipped')
+    expect(b.locator('#current-card')).to_have_class('flip-card')
+    a.get_by_role('button',name='Увеличить прогресс').click()
+    expect(b.locator('#progress-value')).to_have_text('1')
+    a.get_by_role('button',name='Следующая встреча',exact=False).click()
+    a.get_by_role('button',name='Отмена',exact=True).click()
+    expect(a.locator('#day-value')).to_have_text('1')
+    a.get_by_role('button',name='Следующая встреча',exact=False).click()
+    a.get_by_role('button',name='Подтвердить',exact=True).click()
+    expect(b.locator('#day-value')).to_have_text('2')
+    expect(a.locator('#current-card')).to_have_class('flip-card')
+    a.wait_for_function("document.querySelector('#card-front').complete && document.querySelector('#card-front').naturalWidth > 0")
+    ARTIFACTS.mkdir(exist_ok=True)
+    a.screenshot(path=str(ARTIFACTS / 'desktop.png'),full_page=True,animations='disabled')
+    a.get_by_role('button',name='История встреч',exact=False).click()
+    a.locator('.history-row').first.click()
+    expect(a.locator('#history-card')).to_be_visible()
+    a.locator('#history-card').click()
+    expect(a.locator('#history-card')).to_have_class('flip-card flipped')
+    a.get_by_role('button',name='Закрыть окно').click()
+    a.get_by_role('button',name='Новая игра',exact=True).click()
+    a.get_by_role('button',name='Подтвердить',exact=True).click()
+    expect(a.get_by_role('heading',name='Выберите тирана')).to_be_visible()
+    expect(b.get_by_role('heading',name='Выберите тирана')).to_be_visible()
+    a.screenshot(path=str(ARTIFACTS / 'setup.png'),full_page=True)
+    assert errors == []
+    a.close(); b.close()
+
+
+def test_mobile_qr_special_cards_and_request_failure(browser_app, tmp_path):
+    base,browser = browser_app
+    page = browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
+    page.set_default_timeout(8000)
+    start_game(page,base)
+    page.get_by_role('button',name='Подключить устройство').click()
+    expect(page.locator('#join-qr')).to_be_visible()
+    page.wait_for_function("document.querySelector('#join-qr').naturalWidth > 0")
+    ARTIFACTS.mkdir(exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS / 'mobile-qr.png'),full_page=True)
+    assert '127.0.0.1' not in page.locator('#join-url').input_value()
+    page.get_by_role('button',name='Закрыть окно').click()
+    page.get_by_role('button',name='Добавить особые карты').click()
+    checks = page.locator('#modal-content input[type=checkbox]')
+    assert checks.count() == 4
+    assert all(not c.is_checked() for c in checks.all())
+    checks.first.check()
+    page.get_by_role('button',name='Замешать выбранные').click()
+    expect(page.locator('#modal')).not_to_be_visible()
+    page.get_by_role('button',name='Добавить особые карты').click()
+    assert page.locator('#modal-content input[type=checkbox]:disabled').count() == 1
+    page.get_by_role('button',name='Закрыть окно').click()
+    page.route('**/api/actions',lambda route: route.fulfill(status=503,json={'detail':'Сохранение недоступно'}))
+    page.get_by_role('button',name='Увеличить прогресс').click()
+    expect(page.locator('#toast')).to_contain_text('Сохранение недоступно')
+    expect(page.locator('#progress-value')).to_have_text('0')
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    page.screenshot(path=str(ARTIFACTS / 'mobile.png'),full_page=True)
+    page.close()
+
+
+def test_audio_is_local_restarts_and_stale_confirmation_is_dismissed(browser_app):
+    base,browser = browser_app
+    a,b = browser.new_page(),browser.new_page()
+    a.set_default_timeout(8000); b.set_default_timeout(8000)
+    start_game(a,base); b.goto(base)
+    expect(b.locator('#day-value')).to_have_text('1')
+    a.get_by_role('button',name='Воспроизвести озвучку',exact=True).click()
+    a.wait_for_function("!document.querySelector('#narration').paused")
+    assert b.locator('#narration').evaluate('(audio) => audio.paused')
+    a.get_by_role('button',name='Остановить озвучку',exact=True).click()
+    assert a.locator('#narration').evaluate('(audio) => audio.paused && audio.currentTime === 0')
+    a.get_by_role('button',name='Воспроизвести озвучку',exact=True).click()
+    a.wait_for_function("!document.querySelector('#narration').paused")
+    b.locator('#next-button').click(); b.get_by_role('button',name='Подтвердить',exact=True).click()
+    expect(a.locator('#day-value')).to_have_text('2')
+    assert a.locator('#narration').evaluate('(audio) => audio.paused && audio.currentTime === 0')
+    a.locator('#next-button').click()
+    b.locator('#next-button').click(); b.get_by_role('button',name='Подтвердить',exact=True).click()
+    expect(a.locator('#day-value')).to_have_text('3')
+    a.get_by_role('button',name='Подтвердить',exact=True).click()
+    expect(a.locator('#toast')).to_contain_text('Игра уже изменилась')
+    expect(a.locator('#day-value')).to_have_text('3')
+    expect(a.locator('#modal')).not_to_be_visible()
+    a.close(); b.close()
+
+
+def test_reconnect_retries_failed_image_without_resetting_healthy_flip(browser_app):
+    base,browser = browser_app
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    requests=[]
+    def face_request(route):
+        requests.append(route.request.url)
+        if len(requests) == 1:
+            route.abort('internetdisconnected')
+        else:
+            route.continue_()
+    page.route('**/media/*/front*',face_request)
+    start_game(page,base)
+    page.wait_for_function("document.querySelector('#card-front').complete && !!document.querySelector('#card-front').src && !document.querySelector('#card-front').naturalWidth")
+    page.evaluate('wslist[0].close()')
+    page.wait_for_function("wslist.length>1 && document.querySelector('#connection-dot').classList.contains('online')")
+    page.wait_for_function("document.querySelector('#card-front').naturalWidth > 0",timeout=5000)
+    assert len(requests) >= 2
+    page.locator('#current-card').click()
+    page.evaluate('wslist[wslist.length-1].close()')
+    page.wait_for_function("wslist.length>2 && document.querySelector('#connection-dot').classList.contains('online')")
+    expect(page.locator('#current-card')).to_have_class('flip-card flipped')
+    page.close()
+
+
+def test_normal_websocket_close_does_not_report_server_error(browser_app,request):
+    base,browser = browser_app
+    page = browser.new_page()
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    start_game(page,base)
+    page.evaluate('wslist[0].close()')
+    page.wait_for_function("wslist.length>1 && document.querySelector('#connection-dot').classList.contains('online')")
+    # Verify the real ASGI server's log, after it has processed the disconnect.
+    assert 'Exception in ASGI application' not in request.node.server_log.read_text(encoding='utf-8',errors='replace')
+    page.close()
