@@ -96,6 +96,64 @@ def test_return_allows_same_card_with_new_occurrence(engine):
     assert state['history'][-1]['status'] == 'returned'
 
 
+@pytest.mark.parametrize('deck_size', [1, 4])
+def test_same_day_return_draws_top_before_shuffling_remainder(engine, monkeypatch, deck_size):
+    state = engine.new('drellen')
+    for _ in range(3):
+        state = engine.apply(state, 'next', {})
+    state['deck'] = state['deck'][:deck_size]
+    state['progress'] = 2
+    before = copy.deepcopy(state)
+    old = before['current']['card_id']
+    top = before['deck'][0]
+    shuffles = []
+    shuffle = engine.rng.shuffle
+
+    def record_shuffle(deck):
+        shuffles.append(deck[:])
+        shuffle(deck)
+
+    monkeypatch.setattr(engine.rng, 'shuffle', record_shuffle)
+    result = engine.apply(state, 'return_same_day', {})
+    assert state == before
+    assert result['current']['card_id'] == top
+    assert result['current']['instance_id'] != before['current']['instance_id']
+    assert result['day'] == 4 and result['progress'] == 2
+    assert result['history'] == before['history'] + [
+        {'card_id': old, 'day': 4, 'status': 'returned'}]
+    assert result['seen'] == before['seen'] + [top]
+    assert shuffles == [before['deck'][1:] + [old]]
+    assert sorted(result['deck']) == sorted(before['deck'][1:] + [old])
+    assert len(result['deck']) == deck_size and result['deck'].count(old) == 1
+    if deck_size == 1:
+        again = engine.apply(result, 'return_same_day', {})
+        assert again['current']['card_id'] == old
+        assert again['current']['instance_id'] != before['current']['instance_id']
+        assert again['deck'] == [top] and again['day'] == 4
+
+
+@pytest.mark.parametrize('day', [1, 2, 3])
+def test_same_day_return_rejects_starting_days_without_changes(engine, day):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    state['day'] = day
+    before = copy.deepcopy(state)
+    with pytest.raises(DomainError, match='с дня 4'):
+        engine.apply(state, 'return_same_day', {})
+    assert state == before
+
+
+def test_same_day_return_rejects_empty_deck_without_changes(engine):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    state['day'] = 4
+    state['deck'] = []
+    before = copy.deepcopy(state)
+    with pytest.raises(DomainError, match='Колода закончилась'):
+        engine.apply(state, 'return_same_day', {})
+    assert state == before
+
+
 def test_specials_add_once_and_exhaustion_is_atomic(engine):
     from tmb.engine import DomainError
     state = engine.new('drellen')

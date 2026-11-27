@@ -147,6 +147,47 @@ def test_cross_origin_mutation_is_refused(app):
         assert client.get('/api/state').json() == before
 
 
+def test_same_day_return_is_shared_deduplicated_and_durable(app, tmp_path):
+    with TestClient(app) as client:
+        state = create(client)
+        for _ in range(3):
+            state = client.post('/api/actions', json={**meta(state), 'kind': 'next'}).json()
+        before = app.state.service.read_internal()['game']
+        command = {**meta(state), 'kind': 'return_same_day', 'payload': {}}
+        with client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
+            assert a.receive_json() == b.receive_json() == state
+            response = client.post('/api/actions', json=command)
+            assert response.status_code == 200
+            after = response.json()
+            assert a.receive_json() == b.receive_json() == after
+        assert after['revision'] == state['revision'] + 1
+        assert after['game']['day'] == 4
+        assert after['game']['current']['card']['id'] == before['deck'][0]
+        assert after['game']['remaining_count'] == state['game']['remaining_count']
+        assert after['game']['history'][-1] == {
+            'card': state['game']['current']['card'], 'day': 4, 'status': 'returned'}
+        hidden = app.state.service.read_internal()['game']
+        assert hidden['deck'].count(before['current']['card_id']) == 1
+        assert client.post('/api/actions', json=command).json() == after
+        stale = client.post('/api/actions', json={**meta(state), 'kind': 'return_same_day'})
+        assert stale.status_code == 409 and stale.json()['state'] == after
+        assert app.state.service.read_internal()['game'] == hidden
+    from tmb.app import create_app
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3', adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json() == after
+        assert client.app.state.service.read_internal()['game'] == hidden
+        assert client.post('/api/actions', json=command).json() == after
+
+
+def test_same_day_return_before_day_four_does_not_save_a_revision(app):
+    with TestClient(app) as client:
+        state = create(client)
+        response = client.post('/api/actions', json={**meta(state), 'kind': 'return_same_day'})
+        assert response.status_code == 422
+        assert 'с дня 4' in response.json()['detail']
+        assert client.get('/api/state').json() == state
+
+
 def test_special_removal_is_shared_deduplicated_and_durable(app, tmp_path):
     with TestClient(app) as client, client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
         a.receive_json(); b.receive_json()

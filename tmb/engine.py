@@ -88,6 +88,17 @@ class Engine:
             state['deck'] = [c for c in state['deck'] if c not in remove] + additions
             state['added_specials'] = [c for c in state['added_specials'] if c not in remove] + additions
             self.rng.shuffle(state['deck'])
+        elif kind == 'return_same_day':
+            if state['day'] < 4:
+                raise DomainError('Замешивание в тот же день доступно с дня 4.')
+            if not state['deck']:
+                raise DomainError('Колода закончилась. Добавьте доступную особую карту или начните новую игру.')
+            current = state['current']['card_id']
+            card = state['deck'].pop(0)
+            state['history'].append({'card_id': current, 'day': state['day'], 'status': 'returned'})
+            state['deck'].append(current)
+            self.rng.shuffle(state['deck'])
+            self._show(state, card)
         elif kind in ('next', 'return', 'replace'):
             current = state['current']['card_id']
             state['history'].append({'card_id': current, 'day': state['day'],

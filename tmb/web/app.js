@@ -68,7 +68,14 @@ function updateControls() {
   document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
   $('#special-button').disabled = disabled;
   $('#create-button').disabled = disabled || !selectedTyrant;
-  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true');
+  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true'
+    || Number(b.dataset.minDay || 0) > (snapshot?.game?.day || 0));
+  const returnDayHelp = $('#return-day-help');
+  if (returnDayHelp) returnDayHelp.hidden = (snapshot?.game?.day || 0) >= 4;
+  const returnPending = busy && dialog.dataset.returnMode === 'true';
+  $('#modal-close').disabled = returnPending;
+  const returnCancel = $('#return-cancel');
+  if (returnCancel) returnCancel.disabled = returnPending;
   $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
   $('#connection-dot').classList.toggle('online', connected);
 }
@@ -181,6 +188,8 @@ setInterval(() => { if (socket?.readyState === WebSocket.OPEN) socket.send('ping
 function openModal(title, wide = false) {
   $('#modal-title').textContent = title; $('#modal-content').replaceChildren(); $('#modal-actions').replaceChildren();
   $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
+  delete dialog.dataset.returnMode;
+  $('#modal-close').disabled = false;
   dialog.classList.toggle('history-view', wide);
   if (!dialog.open) dialog.showModal();
 }
@@ -195,10 +204,34 @@ function confirmAction(title, description, kind) {
   modalButton('Отмена', () => dialog.close());
   modalButton('Подтвердить', async () => { if (await command(kind, {}, expected)) dialog.close(); }, true, true);
 }
-$('#modal-close').onclick = () => dialog.close();
-dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+function chooseReturnMode() {
+  const expected = capture();
+  openModal('Замешать встречу назад');
+  dialog.dataset.returnMode = 'true';
+  $('#modal-content').append(
+    el('p', 'dialog-copy', '+1 день — текущая карта вернётся в основную колоду, которая будет перемешана. День увеличится на 1, затем откроется встреча. Возвращённая карта может выпасть сразу.'),
+    el('p', 'dialog-copy', 'тот же день — сначала откроется следующая карта основной колоды, затем прежняя карта будет замешана в остаток. День и прогресс не изменятся. Если колода пуста, действие отменяется без изменений.'),
+  );
+  const dayHelp = el('p', 'dialog-copy', 'Доступно с дня 4');
+  dayHelp.id = 'return-day-help';
+  $('#modal-content').append(dayHelp);
+  modalButton('+1 день', async () => { if (await command('return', {}, expected)) dialog.close(); }, true, true);
+  const sameDay = modalButton('тот же день', async () => { if (await command('return_same_day', {}, expected)) dialog.close(); }, false, true);
+  sameDay.dataset.minDay = '4';
+  const cancel = modalButton('Отмена', dismissModal);
+  cancel.id = 'return-cancel';
+  updateControls();
+}
+function dismissModal(event) {
+  event?.preventDefault();
+  if (busy && dialog.dataset.returnMode === 'true') return;
+  dialog.close();
+}
+$('#modal-close').onclick = dismissModal;
+dialog.addEventListener('cancel', dismissModal);
+dialog.addEventListener('click', event => { if (event.target === dialog) dismissModal(event); });
 $('#next-button').onclick = () => confirmAction('Следующая встреча', 'Текущая карта попадет в историю. День увеличится на 1, и откроется новая встреча.', 'next');
-$('#return-button').onclick = () => confirmAction('Замешать встречу назад', 'Текущая карта вернется в основную колоду, которая будет перемешана. День увеличится на 1. Возвращенная карта может выпасть снова.', 'return');
+$('#return-button').onclick = chooseReturnMode;
 $('#replace-button').onclick = () => confirmAction('Заменить встречу', 'Текущая карта будет сброшена и заменена другой. День останется прежним.', 'replace');
 $('#reset-button').onclick = () => confirmAction('Начать новую игру', 'Текущая партия и ее история будут сброшены для всех участников. Вы вернетесь к выбору тирана.', 'reset');
 document.querySelectorAll('[data-counter]').forEach(button => button.onclick = () => command('counter', {counter:button.dataset.counter,delta:Number(button.dataset.delta)}));

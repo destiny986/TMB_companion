@@ -380,6 +380,164 @@ def post_action(page, base, state, kind, payload=None):
     return response.json()
 
 
+def test_return_mode_dialog_cancels_and_keeps_day_restriction_after_reconnect(browser_app):
+    base, browser = browser_app
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    start_game(page, base)
+    state = page.request.get(base + '/api/state').json()
+    expect(page.locator('#return-button .action-detail')).to_have_text('+1 день / тот же день')
+    expect(page.locator('#return-button [data-icon]')).to_have_attribute('data-icon', 'shuffle')
+    for day in (1, 2, 3):
+        if day > 1:
+            state = post_action(page, base, state, 'counter', {'counter': 'day', 'delta': 1})
+        expect(page.locator('#day-value')).to_have_text(str(day))
+        page.locator('#return-button').click()
+        expect(page.locator('#modal-title')).to_have_text('Замешать встречу назад')
+        expect(page.locator('#modal-actions button')).to_have_count(3)
+        expect(page.get_by_role('button', name='+1 день', exact=True)).to_be_enabled()
+        expect(page.get_by_role('button', name='тот же день', exact=True)).to_be_disabled()
+        expect(page.get_by_text('Доступно с дня 4', exact=True)).to_be_visible()
+        page.get_by_role('button', name='Отмена', exact=True).click()
+        expect(page.locator('#modal')).not_to_be_visible()
+        assert page.request.get(base + '/api/state').json() == state
+    page.locator('#return-button').click()
+    advance = page.get_by_role('button', name='+1 день', exact=True)
+    same_day = page.get_by_role('button', name='тот же день', exact=True)
+    page.evaluate('wslist[wslist.length-1].close()')
+    expect(page.locator('#connection-status')).to_have_text('Переподключение…')
+    expect(advance).to_be_disabled()
+    expect(same_day).to_be_disabled()
+    expect(page.locator('#connection-status')).to_have_text('В сети')
+    expect(advance).to_be_enabled()
+    expect(same_day).to_be_disabled()
+    state = post_action(page, base, state, 'counter', {'counter': 'day', 'delta': 1})
+    expect(same_day).to_be_enabled()
+    expect(page.get_by_text('Доступно с дня 4', exact=True)).to_be_hidden()
+    state = post_action(page, base, state, 'counter', {'counter': 'day', 'delta': -1})
+    expect(same_day).to_be_disabled()
+    page.get_by_role('button', name='Отмена', exact=True).click()
+    assert page.request.get(base + '/api/state').json() == state
+    page.close()
+
+
+def test_return_modes_apply_once_and_sync_the_new_encounter(browser_app):
+    base, browser = browser_app
+    a, b = browser.new_page(), browser.new_page()
+    a.set_default_timeout(8000)
+    b.set_default_timeout(8000)
+    start_game(a, base)
+    b.goto(base)
+    expect(b.locator('#connection-status')).to_have_text('В сети')
+    before = a.request.get(base + '/api/state').json()
+    a.locator('#return-button').click()
+    a.get_by_role('button', name='+1 день', exact=True).click()
+    expect(a.locator('#modal')).not_to_be_visible()
+    expect(a.locator('#day-value')).to_have_text('2')
+    expect(b.locator('#day-value')).to_have_text('2')
+    state = a.request.get(base + '/api/state').json()
+    assert state['revision'] == before['revision'] + 1
+    assert state['game']['remaining_count'] == before['game']['remaining_count'] + 1
+    assert state['game']['history'][-1] == {
+        'card': before['game']['current']['card'], 'day': 1, 'status': 'returned'}
+    for _ in range(2):
+        state = post_action(a, base, state, 'next')
+    state = post_action(a, base, state, 'counter', {'counter': 'progress', 'delta': 1})
+    expect(a.locator('#day-value')).to_have_text('4')
+    expect(b.locator('#day-value')).to_have_text('4')
+    before = state
+    a.locator('#current-card').click()
+    a.get_by_role('button', name='Воспроизвести озвучку', exact=True).click()
+    a.wait_for_function("!document.querySelector('#narration').paused")
+    a.locator('#return-button').click()
+    a.get_by_role('button', name='тот же день', exact=True).click()
+    expect(a.locator('#modal')).not_to_be_visible()
+    state = a.request.get(base + '/api/state').json()
+    assert state['revision'] == before['revision'] + 1
+    assert state['game']['day'] == 4 and state['game']['progress'] == 1
+    assert state['game']['remaining_count'] == before['game']['remaining_count']
+    assert state['game']['current']['card']['id'] != before['game']['current']['card']['id']
+    assert state['game']['history'][-1] == {
+        'card': before['game']['current']['card'], 'day': 4, 'status': 'returned'}
+    for page in (a, b):
+        expect(page.locator('#card-front')).to_have_attribute('src', state['game']['current']['card']['front'])
+        expect(page.locator('#day-value')).to_have_text('4')
+        expect(page.locator('#progress-value')).to_have_text('1')
+    expect(a.locator('#current-card')).not_to_have_class('flip-card flipped')
+    assert a.locator('#narration').evaluate('(audio) => audio.paused && audio.currentTime === 0')
+    for width in (320, 390, 1001, 1440):
+        a.set_viewport_size({'width': width, 'height': 900})
+        button = a.locator('#return-button')
+        button.scroll_into_view_if_needed()
+        assert button.evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        a.locator('#return-button').click()
+        assert a.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        assert a.locator('#modal').evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        for label in ('+1 день', 'тот же день', 'Отмена'):
+            expect(a.get_by_role('button', name=label, exact=True)).to_be_in_viewport()
+        ARTIFACTS.mkdir(exist_ok=True)
+        a.screenshot(path=str(ARTIFACTS / f'return-modes-{width}.png'), full_page=True)
+        a.get_by_role('button', name='Отмена', exact=True).click()
+    a.close()
+    b.close()
+
+
+def test_return_modes_block_pending_requests_show_errors_and_reject_stale_dialog(browser_app):
+    base, browser = browser_app
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    start_game(page, base)
+    state = page.request.get(base + '/api/state').json()
+    for _ in range(3):
+        state = post_action(page, base, state, 'next')
+    expect(page.locator('#day-value')).to_have_text('4')
+    page.locator('#return-button').click()
+    advance = page.get_by_role('button', name='+1 день', exact=True)
+    same_day = page.get_by_role('button', name='тот же день', exact=True)
+    pending = []
+    page.route('**/api/actions', lambda route: pending.append(route))
+    same_day.click()
+    expect(advance).to_be_disabled()
+    expect(same_day).to_be_disabled()
+    page.keyboard.press('Escape')
+    expect(page.locator('#modal')).to_be_visible()
+    expect(page.get_by_role('button', name='Отмена', exact=True)).to_be_disabled()
+    expect(page.get_by_role('button', name='Закрыть окно', exact=True)).to_be_disabled()
+    page.mouse.click(2, 2)  # The native dialog backdrop must not dismiss a pending action.
+    expect(page.locator('#modal')).to_be_visible()
+    assert len(pending) == 1
+    pending.pop().fulfill(status=503, json={'detail': 'Сохранение недоступно'})
+    expect(page.locator('#modal [role=alert]')).to_have_text('Сохранение недоступно')
+    expect(page.locator('#modal')).to_be_visible()
+    expect(advance).to_be_enabled()
+    expect(same_day).to_be_enabled()
+    expect(page.get_by_role('button', name='Отмена', exact=True)).to_be_enabled()
+    expect(page.get_by_role('button', name='Закрыть окно', exact=True)).to_be_enabled()
+    assert page.request.get(base + '/api/state').json() == state
+    advance.click()
+    expect(advance).to_be_disabled()
+    expect(same_day).to_be_disabled()
+    expect(page.get_by_role('button', name='Отмена', exact=True)).to_be_disabled()
+    expect(page.get_by_role('button', name='Закрыть окно', exact=True)).to_be_disabled()
+    page.keyboard.press('Escape')
+    page.mouse.click(2, 2)
+    expect(page.locator('#modal')).to_be_visible()
+    assert len(pending) == 1
+    pending.pop().fulfill(status=422, json={'detail': 'Колода закончилась.'})
+    expect(page.locator('#modal [role=alert]')).to_have_text('Колода закончилась.')
+    expect(advance).to_be_enabled()
+    expect(same_day).to_be_enabled()
+    page.unroute('**/api/actions')
+    state = post_action(page, base, state, 'counter', {'counter': 'progress', 'delta': 1})
+    expect(page.locator('#progress-value')).to_have_text('1')
+    same_day.click()
+    expect(page.locator('#modal')).not_to_be_visible()
+    expect(page.locator('#toast')).to_contain_text('Игра уже изменилась')
+    assert page.request.get(base + '/api/state').json() == state
+    page.close()
+
+
 def test_special_cards_draft_conflict_busy_failure_and_reconnect(browser_app):
     base, browser = browser_app
     page = browser.new_page()
@@ -467,9 +625,11 @@ def test_history_titles_metadata_statuses_and_fallback(browser_app):
     page = browser.new_page(viewport={'width':1440,'height':1000})
     page.set_default_timeout(8000)
     start_game(page,base)
-    for button in ('Следующая встреча', 'Замешать назад', 'Заменить встречу'):
-        page.get_by_role('button',name=button,exact=False).click()
-        page.get_by_role('button',name='Подтвердить',exact=True).click()
+    for selector, confirmation in (('#next-button', 'Подтвердить'),
+                                   ('#return-button', '+1 день'),
+                                   ('#replace-button', 'Подтвердить')):
+        page.locator(selector).click()
+        page.get_by_role('button',name=confirmation,exact=True).click()
         expect(page.locator('#modal')).not_to_be_visible()
     state = page.request.get(base + '/api/state').json()
     history = state['game']['history']
