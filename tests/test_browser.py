@@ -312,63 +312,103 @@ def test_mobile_qr_special_cards_and_request_failure(browser_app, tmp_path):
         ):
             row = page.locator('.special-row').filter(has_text=title)
             expect(row).to_be_visible()
-            assert row.locator('span').evaluate('(node) => node.firstChild.textContent') == title
+            assert row.locator('.special-copy').evaluate('(node) => node.firstChild.textContent') == title
             expect(row.locator('small')).to_have_text(detail)
+            for button in row.get_by_role('button').all():
+                bounds = button.bounding_box()
+                assert bounds['width'] >= 44 and bounds['height'] >= 44
         assert page.locator('#modal').evaluate('(node) => node.scrollWidth <= node.clientWidth')
         page.screenshot(path=str(ARTIFACTS / f'special-cards-{width}.png'),full_page=True)
-    checks = page.locator('#modal-content input[type=checkbox]')
-    apply = page.get_by_role('button',name='Применить',exact=True)
-    assert checks.count() == 4
-    assert all(not c.is_checked() for c in checks.all())
-    expect(apply).to_be_disabled()
+    assert page.locator('#modal-content input[type=checkbox]').count() == 0
+    assert page.get_by_role('button',name='Применить',exact=True).count() == 0
     before = page.request.get(base + '/api/state').json()
-    selected_title = page.locator('.special-row span').first.evaluate('(node) => node.firstChild.textContent')
-    checks.first.check()
-    expect(apply).to_be_enabled()
-    checks.first.uncheck()
-    expect(apply).to_be_disabled()
-    checks.first.check()
-    apply.click()
-    expect(page.locator('#modal')).not_to_be_visible()
+    first = page.locator('.special-row').nth(0)
+    second = page.locator('.special-row').nth(1)
+    first.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(page.locator('#modal')).to_be_visible()
     expect(page.locator('#deck-count')).to_have_text(str(before['game']['remaining_count'] + 1))
-    page.get_by_role('button',name='Особые карты',exact=True).click()
-    assert page.locator('#modal-content input[type=checkbox]:disabled').count() == 0
-    selected_row = page.locator('.special-row').filter(has_text=selected_title)
-    expect(selected_row.locator('input')).to_be_checked()
-    expect(selected_row.locator('input')).to_be_enabled()
-    expect(selected_row.locator('small')).to_contain_text('в колоде')
-    expect(apply).to_be_disabled()
-    selected_row.locator('input').uncheck()
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
+    expect(first.locator('.special-status')).to_have_text('В колоде')
+    second.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(page.locator('#deck-count')).to_have_text(str(before['game']['remaining_count'] + 2))
     page.get_by_role('button',name='Закрыть окно').click()
     page.get_by_role('button',name='Особые карты',exact=True).click()
-    expect(selected_row.locator('input')).to_be_checked()  # close cancels the draft
-    selected_row.locator('input').uncheck()
-    checks.nth(1).check()  # one atomic mixed edit
-    apply.click()
-    expect(page.locator('#modal')).not_to_be_visible()
-    page.get_by_role('button',name='Особые карты',exact=True).click()
-    expect(checks.first).not_to_be_checked()
-    expect(checks.nth(1)).to_be_checked()
-    checks.nth(1).uncheck()  # remove all selected specials
-    apply.click()
-    expect(page.locator('#modal')).not_to_be_visible()
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
+    first.get_by_role('button',name='Убрать из колоды',exact=False).click()
+    first.get_by_role('button',name='Замешать в колоду',exact=False).click()
+    expect(page.locator('#deck-count')).to_have_text(str(before['game']['remaining_count'] + 2))
+    first.get_by_role('button',name='Убрать из колоды',exact=False).click()
+    second.get_by_role('button',name='Убрать из колоды',exact=False).click()
     expect(page.locator('#deck-count')).to_have_text(str(before['game']['remaining_count']))
     after = page.request.get(base + '/api/state').json()
     for key in ('day', 'progress', 'current', 'history'):
         assert after['game'][key] == before['game'][key]
     page.reload()
     page.get_by_role('button',name='Особые карты',exact=True).click()
-    expect(checks.first).not_to_be_checked()
-    checks.first.check()  # removed card can be added again
-    apply.click()
-    expect(page.locator('#modal')).not_to_be_visible()
+    first.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
     page.route('**/api/actions',lambda route: route.fulfill(status=503,json={'detail':'Сохранение недоступно'}))
-    page.get_by_role('button',name='Увеличить прогресс').click()
-    expect(page.locator('#toast')).to_contain_text('Сохранение недоступно')
+    first.get_by_role('button',name='Убрать из колоды',exact=False).click()
+    expect(page.locator('#modal-status')).to_contain_text('Сохранение недоступно')
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
     expect(page.locator('#progress-value')).to_have_text('0')
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
     page.screenshot(path=str(ARTIFACTS / 'mobile.png'),full_page=True)
     page.close()
+
+
+def test_special_cards_live_updates_conflicts_and_pending_controls(browser_app):
+    base, browser = browser_app
+    page = browser.new_page(viewport={'width':390, 'height':500})
+    other = browser.new_page()
+    page.set_default_timeout(8000)
+    other.set_default_timeout(8000)
+    start_game(page, base)
+    other.goto(base)
+    expect(other.locator('#connection-status')).to_have_text('В сети')
+    for client in (page, other):
+        client.get_by_role('button',name='Особые карты',exact=True).click()
+    first = page.locator('.special-row').first
+    other.locator('.special-row').first.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
+    # The next click captures the revision received while the dialog was open.
+    second = page.locator('.special-row').nth(1)
+    second.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(other.locator('.special-row').nth(1).get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
+
+    scroll = page.locator('#modal').evaluate('(node) => { node.scrollTop = 40; return node.scrollTop; }')
+    assert scroll > 0
+    state = page.request.get(base + '/api/state').json()
+    state = post_action(page, base, state, 'counter', {'counter':'progress', 'delta':1})
+    expect(page.locator('#progress-value')).to_have_text('1')
+    assert page.locator('#modal').evaluate('(node) => node.scrollTop') == scroll
+    ARTIFACTS.mkdir(exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS / 'special-actions-390.png'), full_page=True)
+
+    def concurrent_change(route):
+        state = page.request.get(base + '/api/state').json()
+        post_action(page, base, state, 'counter', {'counter':'progress', 'delta':1})
+        route.continue_()
+    page.route('**/api/actions', concurrent_change, times=1)
+    first.get_by_role('button',name='Убрать из колоды',exact=False).click()
+    expect(page.locator('#modal-status')).to_contain_text('Игра уже изменилась')
+    expect(page.locator('#modal')).to_be_visible()
+    expect(first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
+
+    pending = []
+    page.route('**/api/actions', lambda route: pending.append(route), times=1)
+    first.get_by_role('button',name='Убрать из колоды',exact=False).click()
+    expect(page.get_by_role('button',name='Закрыть окно')).to_be_disabled()
+    assert all(button.is_disabled() for button in page.locator('.special-action').all())
+    page.keyboard.press('Escape')
+    expect(page.locator('#modal')).to_be_visible()
+    assert len(pending) == 1
+    pending[0].continue_()
+    expect(first.get_by_role('button',name='Положить сверху',exact=False)).to_be_enabled()
+    expect(page.get_by_role('button',name='Закрыть окно')).to_be_enabled()
+    expect(other.locator('.special-row').first.get_by_role('button',name='Положить сверху',exact=False)).to_be_enabled()
+    page.close()
+    other.close()
 
 
 def post_action(page, base, state, kind, payload=None):
@@ -538,7 +578,7 @@ def test_return_modes_block_pending_requests_show_errors_and_reject_stale_dialog
     page.close()
 
 
-def test_special_cards_draft_conflict_busy_failure_and_reconnect(browser_app):
+def test_special_cards_failure_and_reconnect_preserve_confirmed_state(browser_app):
     base, browser = browser_app
     page = browser.new_page()
     page.set_default_timeout(8000)
@@ -546,28 +586,19 @@ def test_special_cards_draft_conflict_busy_failure_and_reconnect(browser_app):
     start_game(page, base)
     state = page.request.get(base + '/api/state').json()
     page.locator('#special-button').click()
-    check = page.locator('.special-row input').first
-    apply = page.get_by_role('button', name='Применить', exact=True)
-    check.check()
+    row = page.locator('.special-row').first
+    top = row.get_by_role('button', name='Положить сверху', exact=False)
     state = post_action(page, base, state, 'counter', {'counter': 'progress', 'delta': 1})
     expect(page.locator('#progress-value')).to_have_text('1')
-    apply.click()
-    expect(page.locator('#toast')).to_contain_text('Игра уже изменилась')
-    expect(page.locator('#modal')).not_to_be_visible()
-    assert page.request.get(base + '/api/state').json() == state
-    page.locator('#special-button').click()
-    expect(check).not_to_be_checked()
-    expect(apply).to_be_disabled()
     page.evaluate('wslist[wslist.length-1].close()')
     expect(page.locator('#connection-status')).to_have_text('Переподключение…')
-    expect(apply).to_be_disabled()
+    expect(top).to_be_disabled()
     expect(page.locator('#connection-status')).to_have_text('В сети')
-    expect(apply).to_be_disabled()  # reconnect must preserve the dirty-state guard
-    check.check()
+    expect(top).to_be_enabled()
     pending = []
     page.route('**/api/actions', lambda route: pending.append(route))
-    apply.click()
-    expect(apply).to_be_disabled()
+    top.click()
+    expect(top).to_be_disabled()
     expect(page.locator('#connection-status')).to_have_text('В сети')
     assert len(pending) == 1
     pending[0].fulfill(status=503, json={'detail': 'Сохранение недоступно'})
@@ -577,46 +608,97 @@ def test_special_cards_draft_conflict_busy_failure_and_reconnect(browser_app):
     expect(page.locator('#modal [role=alert]')).to_have_text('Сохранение недоступно')
     expect(page.locator('#modal [role=alert]')).to_be_visible()
     expect(page.locator('#modal')).to_be_visible()
-    expect(check).to_be_checked()
-    expect(apply).to_be_enabled()
+    expect(top).to_be_enabled()
+    assert row.get_by_role('button').count() == 2
     assert page.request.get(base + '/api/state').json() == state
     page.unroute('**/api/actions')
-    apply.click()
-    expect(page.locator('#modal')).not_to_be_visible()
-    page.locator('#special-button').click()
-    expect(check).to_be_checked()
-    expect(apply).to_be_disabled()
+    top.focus()
+    page.keyboard.press('Enter')
+    remove = row.get_by_role('button', name='Убрать из колоды', exact=False)
+    expect(remove).to_be_enabled()
+    expect(remove).to_be_focused()
+    expect(page.locator('#modal')).to_be_visible()
     expect(page.locator('#modal [role=alert]')).to_be_hidden()
     page.close()
 
 
-def test_special_cards_shown_and_returned_are_checked_and_locked(browser_app):
+def test_special_cards_current_played_and_returned_have_correct_actions(browser_app):
     base, browser = browser_app
     page = browser.new_page()
     page.set_default_timeout(8000)
     start_game(page, base)
     state = page.request.get(base + '/api/state').json()
-    special = state['game']['special_cards'][0]['card']['id']
+    special, second = [item['card']['id'] for item in state['game']['special_cards'][:2]]
     state = post_action(page, base, state, 'update_specials',
-                        {'add_card_ids': [special], 'remove_card_ids': []})
+                        {'add_card_ids': [special, second], 'remove_card_ids': [], 'placement':'top'})
     for _ in range(2):
         state = post_action(page, base, state, 'counter', {'counter': 'day', 'delta': 1})
-    for _ in range(state['game']['remaining_count']):
-        state = post_action(page, base, state, 'next')
-        if state['game']['current']['card']['id'] == special:
-            break
+    state = post_action(page, base, state, 'next')
     assert state['game']['current']['card']['id'] == special
-    for phase in ('shown', 'returned'):
-        expect(page.locator('#day-value')).to_have_text(str(state['game']['day']))
-        page.locator('#special-button').click()
-        check = page.locator('.special-row input').first
-        expect(check).to_be_checked()
-        expect(check).to_be_disabled()
-        expect(page.locator('.special-row small').first).to_contain_text('уже показывалась')
-        expect(page.get_by_role('button', name='Применить', exact=True)).to_be_disabled()
-        page.get_by_role('button', name='Закрыть окно').click()
-        if phase == 'shown':
-            state = post_action(page, base, state, 'return')
+    expect(page.locator('#day-value')).to_have_text('4')
+    page.locator('#special-button').click()
+    row = page.locator('.special-row').first
+    remove = row.get_by_role('button',name='Убрать из колоды',exact=False)
+    expect(remove).to_be_disabled()
+    expect(row.locator('.special-status')).to_contain_text('Текущая карта')
+    state = post_action(page, base, state, 'return_same_day')
+    expect(remove).to_be_enabled()
+    expect(row.locator('.special-status')).to_have_text('В колоде')
+    remove.click()
+    top = row.get_by_role('button',name='Положить сверху',exact=False)
+    expect(top).to_be_enabled()
+    top.click()
+    expect(remove).to_be_enabled()
+    state = page.request.get(base + '/api/state').json()
+    state = post_action(page, base, state, 'next')
+    expect(remove).to_be_disabled()
+    expect(row.locator('.special-status')).to_contain_text('Текущая карта')
+    state = post_action(page, base, state, 'next')
+    expect(row.locator('.special-status')).to_contain_text('отсутствует в колоде')
+    expect(remove).to_be_disabled()
+    page.close()
+
+
+@pytest.mark.parametrize('status', [503, 409])
+def test_special_cards_errors_stay_in_view_on_short_screens(browser_app, status):
+    base, browser = browser_app
+    page = browser.new_page(viewport={'width':390, 'height':500})
+    page.set_default_timeout(8000)
+    start_game(page, base)
+    page.locator('#special-button').click()
+    state = page.request.get(base + '/api/state').json()
+    page.route('**/api/actions', lambda route: route.fulfill(status=status,
+        json={'detail':'Не удалось сохранить действие. Повторите после проверки состояния.', 'state':state}))
+    page.locator('.special-row').first.get_by_role('button',name='Положить сверху',exact=False).click()
+    expect(page.locator('#modal-status')).to_contain_text('Не удалось сохранить')
+    expect(page.locator('#modal-status')).to_be_in_viewport()
+    assert page.locator('#modal').evaluate('(node) => node.scrollTop') == 0
+    page.locator('#modal').evaluate('(node) => { node.scrollTop = node.scrollHeight; }')
+    expect(page.locator('#modal-status')).to_be_in_viewport()
+    ARTIFACTS.mkdir(exist_ok=True)
+    page.screenshot(path=str(ARTIFACTS / f'special-error-{status}-390.png'),full_page=True)
+    page.close()
+
+
+def test_special_cards_failed_request_bounds_state_recovery(browser_app):
+    base, browser = browser_app
+    page = browser.new_page()
+    page.set_default_timeout(8000)
+    start_game(page, base)
+    page.locator('#special-button').click()
+    recovery = []
+    page.route('**/api/state', lambda route: recovery.append(route))
+    page.route('**/api/actions', lambda route: route.abort(), times=1)
+    top = page.locator('.special-row').first.get_by_role('button',name='Положить сверху',exact=False)
+    top.click()
+    expect(page.locator('#modal-status')).to_contain_text('Нет ответа от сервера')
+    expect(page.get_by_role('button',name='Закрыть окно')).to_be_disabled()
+    expect(page.get_by_role('button',name='Закрыть окно')).to_be_enabled(timeout=7500)
+    assert len(recovery) == 1
+    expect(top).to_be_enabled()
+    page.unroute('**/api/state')
+    top.click()
+    expect(page.locator('.special-row').first.get_by_role('button',name='Убрать из колоды',exact=False)).to_be_enabled()
     page.close()
 
 

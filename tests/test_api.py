@@ -227,3 +227,41 @@ def test_special_removal_is_shared_deduplicated_and_durable(app, tmp_path):
         response = client.post('/api/actions', json={**meta(after), 'kind': 'add_specials',
                                'payload': {'card_ids': [first]}})
         assert response.status_code == 200
+
+
+def test_top_specials_keep_order_through_removal_and_restart(app, tmp_path):
+    with TestClient(app) as client, client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
+        a.receive_json(); b.receive_json()
+        state = create(client)
+        assert a.receive_json() == b.receive_json() == state
+        original = app.state.service.read_internal()['game']
+        first, second = [item['card']['id'] for item in state['game']['special_cards'][:2]]
+        command = {**meta(state), 'kind':'update_specials', 'payload':{
+            'add_card_ids':[first, second], 'remove_card_ids':[], 'placement':'top'}}
+        response = client.post('/api/actions', json=command)
+        assert response.status_code == 200
+        state = response.json()
+        assert a.receive_json() == b.receive_json() == state
+        assert app.state.service.read_internal()['game']['deck'] == [first, second] + original['deck']
+        assert client.post('/api/actions', json=command).json() == state
+        assert state['revision'] == command['expected_revision'] + 1
+        invalid = client.post('/api/actions', json={**meta(state), 'kind':'update_specials',
+            'payload':{'add_card_ids':[], 'remove_card_ids':[first], 'placement':'bottom'}})
+        assert invalid.status_code == 422 and client.get('/api/state').json() == state
+        response = client.post('/api/actions', json={**meta(state), 'kind':'update_specials',
+            'payload':{'add_card_ids':[], 'remove_card_ids':[second]}})
+        assert response.status_code == 200
+        state = response.json()
+        assert a.receive_json() == b.receive_json() == state
+        assert app.state.service.read_internal()['game']['deck'] == [first] + original['deck']
+        for key in ('day', 'progress', 'planned', 'current', 'history', 'seen'):
+            assert app.state.service.read_internal()['game'][key] == original[key]
+    from tmb.app import create_app
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3', adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json() == state
+        assert client.app.state.service.read_internal()['game']['deck'] == [first] + original['deck']
+        for _ in range(3):
+            response = client.post('/api/actions', json={**meta(state), 'kind':'next'})
+            assert response.status_code == 200
+            state = response.json()
+        assert state['game']['current']['card']['id'] == first

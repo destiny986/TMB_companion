@@ -10,6 +10,8 @@ const paths = {
   flip:'M5 5h14v14H5z M1 12h4 M19 12h4 M8 2l-3 3 3 3 M16 16l3 3-3 3',
   play:'M9 5l11 7-11 7z', stop:'M7 7h10v10H7z',
   replace:'M4 7h15 M15 3l4 4-4 4 M20 17H5 M9 13l-4 4 4 4',
+  top:'M4 10h16v5H4z M4 18h16 M4 21h16 M12 2v6 M9 5l3 3 3-3',
+  remove:'M5 3h10a2 2 0 0 1 2 2v5 M17 19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2 M12 14h10',
 };
 function icon(name) {
   const node = document.createElement('span'); node.className = 'icon';
@@ -32,6 +34,7 @@ function cardInfo(card) {
 
 let snapshot = null, connected = false, busy = false, selectedTyrant = null;
 let occurrence = null, socket = null, retry = 700, toastTimer;
+let specialFocus = null;
 const audio = $('#narration');
 const dialog = $('#modal');
 const statuses = {played:'Разыграна',returned:'Возвращена',replaced:'Заменена'};
@@ -65,19 +68,31 @@ function toast(message) {
 }
 function updateControls() {
   const disabled = !connected || busy || !snapshot;
+  const focused = document.activeElement;
+  if (disabled && focused?.classList.contains('special-action')) {
+    specialFocus = {card:focused.closest('.special-row').dataset.cardId, action:focused.dataset.action};
+  }
   document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
   $('#special-button').disabled = disabled;
   $('#create-button').disabled = disabled || !selectedTyrant;
   document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true'
+    || b.dataset.unavailable === 'true'
     || Number(b.dataset.minDay || 0) > (snapshot?.game?.day || 0));
   const returnDayHelp = $('#return-day-help');
   if (returnDayHelp) returnDayHelp.hidden = (snapshot?.game?.day || 0) >= 4;
   const returnPending = busy && dialog.dataset.returnMode === 'true';
-  $('#modal-close').disabled = returnPending;
+  $('#modal-close').disabled = returnPending || (busy && dialog.dataset.specialMode === 'true');
   const returnCancel = $('#return-cancel');
   if (returnCancel) returnCancel.disabled = returnPending;
   $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
   $('#connection-dot').classList.toggle('online', connected);
+  if (!disabled && specialFocus && dialog.open && dialog.dataset.specialMode === 'true') {
+    const row = Array.from(dialog.querySelectorAll('.special-row')).find(r => r.dataset.cardId === specialFocus.card);
+    const buttons = Array.from(row?.querySelectorAll('.special-action') || []).filter(b => !b.disabled);
+    const target = buttons.find(b => b.dataset.action === specialFocus.action) || buttons[0];
+    (target || $('#modal-close')).focus({preventScroll:true});
+    specialFocus = null;
+  }
 }
 function stopAudio() {
   audio.pause(); audio.currentTime = 0; updateAudio();
@@ -118,6 +133,7 @@ function applyState(next) {
       audio.src = game.current.card.audio;
     }
   } else { stopAudio(); occurrence = null; }
+  if (dialog.open && dialog.dataset.specialMode === 'true' && game) renderSpecialCards();
   updateControls();
 }
 function uuid() {
@@ -155,14 +171,17 @@ async function command(kind, payload = {}, expected = capture()) {
     const result = await response.json();
     if (!response.ok) {
       if (result.state) applyState(result.state);
-      if (response.status === 409) dialog.close();
+      if (response.status === 409 && dialog.dataset.specialMode !== 'true') dialog.close();
       toast(typeof result.detail === 'string' ? result.detail : 'Проверьте введенные данные.');
       return false;
     }
     applyState(result); return true;
   } catch {
     toast('Нет ответа от сервера. Состояние будет обновлено после подключения; не повторяйте действие, пока не проверите экран.');
-    try { const response = await fetch('/api/state'); if (response.ok) applyState(await response.json()); } catch { /* reconnect owns recovery */ }
+    try {
+      const response = await fetch('/api/state', {signal:AbortSignal.timeout(5000)});
+      if (response.ok) applyState(await response.json());
+    } catch { /* reconnect owns recovery */ }
     return false;
   } finally { busy = false; updateControls(); }
 }
@@ -189,6 +208,8 @@ function openModal(title, wide = false) {
   $('#modal-title').textContent = title; $('#modal-content').replaceChildren(); $('#modal-actions').replaceChildren();
   $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
   delete dialog.dataset.returnMode;
+  delete dialog.dataset.specialMode;
+  specialFocus = null;
   $('#modal-close').disabled = false;
   dialog.classList.toggle('history-view', wide);
   if (!dialog.open) dialog.showModal();
@@ -224,7 +245,7 @@ function chooseReturnMode() {
 }
 function dismissModal(event) {
   event?.preventDefault();
-  if (busy && dialog.dataset.returnMode === 'true') return;
+  if (busy && (dialog.dataset.returnMode === 'true' || dialog.dataset.specialMode === 'true')) return;
   dialog.close();
 }
 $('#modal-close').onclick = dismissModal;
@@ -247,33 +268,62 @@ audio.onended = updateAudio; audio.onpause = updateAudio; audio.onplay = updateA
 audio.onerror = () => { if (snapshot?.game) { updateAudio(); toast('Аудиофайл недоступен. Остальные функции игры работают.'); } };
 for (const side of ['front','back']) $(`#card-${side}`).onerror = () => toast('Не удалось загрузить изображение карты. Проверьте подключение к ПК.');
 
+function renderSpecialCards() {
+  const list = $('#special-list');
+  if (!list) return;
+  const scroll = dialog.scrollTop;
+  const focused = document.activeElement;
+  if (focused?.classList.contains('special-action')) {
+    specialFocus = {card:focused.closest('.special-row').dataset.cardId, action:focused.dataset.action};
+  }
+  list.replaceChildren();
+  snapshot.game.special_cards.forEach(({card,available,added,removable}) => {
+    const row = el('div','special-row'); row.dataset.cardId = card.id;
+    const {title,detail} = cardInfo(card);
+    const text = el('span','special-copy',title); text.append(el('small',null,detail));
+    const current = snapshot.game.current.card.id === card.id;
+    const reason = current ? 'Текущая карта — убрать нельзя' : removable ? 'В колоде'
+      : !available ? (added ? 'Уже показывалась — отсутствует в колоде' : 'Карта недоступна') : '';
+    if (reason) text.append(el('span','special-status',reason));
+    const actions = el('span','special-actions');
+    const choices = available ? [['shuffle','Замешать в колоду'],['top','Положить сверху']]
+      : [['remove','Убрать из колоды']];
+    choices.forEach(([action, label]) => {
+      const button = el('button','special-action'); button.type = 'button';
+      button.dataset.mutation = 'true'; button.dataset.action = action;
+      button.dataset.unavailable = String(!available && !removable);
+      button.setAttribute('aria-label',`${label}: ${title}`);
+      button.title = !available && !removable ? reason : label;
+      if (!available && !removable) {
+        text.lastChild.id = `special-status-${card.id}`;
+        button.setAttribute('aria-describedby',text.lastChild.id);
+      }
+      button.append(icon(action));
+      button.onclick = async () => {
+        if (busy || !connected) return;
+        $('#modal-status').hidden = true; $('#modal-status').textContent = '';
+        const payload = {add_card_ids:action === 'remove' ? [] : [card.id],
+          remove_card_ids:action === 'remove' ? [card.id] : []};
+        if (action !== 'remove') payload.placement = action;
+        await command('update_specials',payload);
+      };
+      actions.append(button);
+    });
+    row.append(text,actions); list.append(row);
+  });
+  dialog.scrollTop = scroll;
+}
 $('#special-button').onclick = () => {
   if (!snapshot?.game) return;
-  const expected = capture(); openModal('Особые карты');
-  $('#modal-content').append(el('p','muted','Отметьте карты для добавления или снимите галочки, чтобы убрать ещё не показанные карты. После применения основная колода будет перемешана.'));
-  const checks = [];
-  snapshot.game.special_cards.forEach(({card,available,added,removable}) => {
-    const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id;
-    check.defaultChecked = added; check.checked = added; check.disabled = !available && !removable;
-    if (available || removable) check.dataset.mutation = 'true';
-    checks.push(check);
-    const {title,detail} = cardInfo(card);
-    const text = el('span',null,title);
-    text.append(el('small',null,detail + (removable ? ' · в колоде' : available ? '' : ' · уже показывалась')));
-    label.append(check,text); $('#modal-content').append(label);
+  openModal('Особые карты'); dialog.dataset.specialMode = 'true';
+  const legend = el('div','special-legend');
+  [['shuffle','Замешать'],['top','Положить сверху'],['remove','Убрать']].forEach(([name,label]) => {
+    const item = el('span'); item.append(icon(name),el('span',null,label)); legend.append(item);
   });
-  const apply = modalButton('Применить', async () => {
-    const additions = checks.filter(c => c.checked && !c.defaultChecked).map(c => c.value);
-    const removals = checks.filter(c => !c.checked && c.defaultChecked).map(c => c.value);
-    if (!additions.length && !removals.length) return;
-    if (await command('update_specials', {add_card_ids:additions, remove_card_ids:removals}, expected)) dialog.close();
-  },true,true);
-  const updateDraft = () => {
-    apply.dataset.unchanged = String(!checks.some(c => c.checked !== c.defaultChecked));
-    updateControls();
-  };
-  checks.forEach(check => check.onchange = updateDraft);
-  updateDraft();
+  const list = el('div'); list.id = 'special-list';
+  $('#modal-content').append(legend,
+    el('p','special-help','Действия сохраняются сразу. Добавление сверху и удаление не перемешивают колоду.'),list);
+  renderSpecialCards(); updateControls();
 };
 function showHistory() {
   if (!snapshot?.game) return;

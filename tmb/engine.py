@@ -33,8 +33,9 @@ class Engine:
 
     def _special_options(self, state):
         added = set(state['added_specials'])
-        available = set(self._available(state, self.catalog.specials)) - added
-        removable = (set(self.catalog.specials) & added & set(state['deck'])) - set(state['seen'])
+        current = {state['current']['card_id']}
+        available = set(self.catalog.specials) - added - set(state['deck']) - current
+        removable = (set(self.catalog.specials) & added & set(state['deck'])) - current
         return available, removable
 
     def _show(self, state, card_id):
@@ -75,6 +76,9 @@ class Engine:
             self.rng.shuffle(state['deck'])
         elif kind == 'update_specials':
             additions, removals = payload.get('add_card_ids'), payload.get('remove_card_ids')
+            placement = payload.get('placement', 'shuffle')
+            if placement not in ('shuffle', 'top'):
+                raise DomainError('Выберите добавление сверху или замешивание в колоду.')
             if any(not isinstance(cards, list) or any(not isinstance(c, str) for c in cards)
                    for cards in (additions, removals)):
                 raise DomainError('Передайте списки добавляемых и убираемых особых карт.')
@@ -85,9 +89,11 @@ class Engine:
             if (len(additions) != len(add) or len(removals) != len(remove) or add & remove
                     or not add <= available or not remove <= removable):
                 raise DomainError('Одна из выбранных особых карт недоступна для добавления или удаления.')
-            state['deck'] = [c for c in state['deck'] if c not in remove] + additions
+            remaining = [c for c in state['deck'] if c not in remove]
+            state['deck'] = additions + remaining if placement == 'top' else remaining + additions
             state['added_specials'] = [c for c in state['added_specials'] if c not in remove] + additions
-            self.rng.shuffle(state['deck'])
+            if additions and placement == 'shuffle':
+                self.rng.shuffle(state['deck'])
         elif kind == 'return_same_day':
             if state['day'] < 4:
                 raise DomainError('Замешивание в тот же день доступно с дня 4.')

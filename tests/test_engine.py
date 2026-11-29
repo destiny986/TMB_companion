@@ -216,10 +216,10 @@ def test_specials_update_removes_readds_and_shuffles_only_remaining_deck(engine,
     state = engine.apply(state, 'update_specials',
                          {'add_card_ids': [], 'remove_card_ids': [first]})
     assert state['deck'] == [] and state['added_specials'] == []
-    assert shuffles[-1] == []
+    assert len(shuffles) == 2  # removal alone never shuffles
 
 
-@pytest.mark.parametrize('phase', ['current', 'played', 'replaced', 'returned'])
+@pytest.mark.parametrize('phase', ['current', 'played', 'replaced'])
 def test_specials_update_cannot_remove_shown_cards(engine, phase):
     from tmb.engine import DomainError
     state = engine.new('drellen')
@@ -272,3 +272,103 @@ def test_specials_update_rejects_duplicates_overlap_and_unavailable_cards(engine
         with pytest.raises(DomainError):
             engine.apply(state, 'update_specials', {'add_card_ids': add, 'remove_card_ids': remove})
         assert state == before
+
+
+@pytest.mark.parametrize('day', [1, 2, 3, 4])
+def test_specials_top_preserves_order_and_draws_from_main_deck(engine, monkeypatch, day):
+    state = engine.new('drellen')
+    state['day'] = day
+    original = state
+    before = copy.deepcopy(state)
+    first, second, third = engine.catalog.specials[:3]
+    def unexpected_shuffle(deck):
+        pytest.fail('Putting a card on top must not shuffle the deck')
+    monkeypatch.setattr(engine.rng, 'shuffle', unexpected_shuffle)
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [first, second], 'remove_card_ids': [], 'placement': 'top'})
+    assert state['deck'] == [first, second] + before['deck']
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [third], 'remove_card_ids': [], 'placement': 'top'})
+    assert state['deck'] == [third, first, second] + before['deck']
+    assert {k: v for k, v in state.items() if k not in ('deck', 'added_specials')} == {
+        k: v for k, v in before.items() if k not in ('deck', 'added_specials')}
+    assert original == before
+    if day < 3:
+        state = engine.apply(state, 'next', {})
+        assert state['current']['card_id'] in engine.catalog.starting[day + 1]
+        assert state['deck'][0] == third
+    state['day'] = 3
+    state = engine.apply(state, 'next', {})
+    assert state['current']['card_id'] == third
+
+
+@pytest.mark.parametrize('placement', ['top', 'shuffle', 'legacy'])
+def test_specials_remove_preserves_order_and_allows_returned_card_to_be_readded(engine, monkeypatch, placement):
+    state = engine.new('drellen')
+    first, second = engine.catalog.specials[:2]
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [first, second], 'remove_card_ids': [], 'placement': 'top'})
+    state['day'] = 3
+    state = engine.apply(state, 'next', {})
+    assert state['current']['card_id'] == first
+    state = engine.apply(state, 'return_same_day', {})
+    assert state['current']['card_id'] == second and first in state['deck']
+    assert special_flags(engine, state, first)['removable']
+    before = copy.deepcopy(state)
+    def unexpected_shuffle(deck):
+        pytest.fail('Removing a card must not shuffle the deck')
+    monkeypatch.setattr(engine.rng, 'shuffle', unexpected_shuffle)
+    state = engine.apply(state, 'update_specials', {'add_card_ids': [], 'remove_card_ids': [first]})
+    assert state['deck'] == [c for c in before['deck'] if c != first]
+    assert state['seen'] == before['seen'] and state['history'] == before['history']
+    assert special_flags(engine, state, first)['available']
+    monkeypatch.undo()
+    if placement == 'legacy':
+        state = engine.apply(state, 'add_specials', {'card_ids': [first]})
+    else:
+        state = engine.apply(state, 'update_specials',
+                             {'add_card_ids': [first], 'remove_card_ids': [], 'placement': placement})
+    if placement == 'top':
+        assert state['deck'] == [first] + [c for c in before['deck'] if c != first]
+    assert sorted(state['deck']) == sorted(before['deck'])
+    assert state['deck'].count(first) == 1
+    assert state['seen'].count(first) == 1
+    assert state['history'] == before['history']
+
+
+def test_specials_top_and_removal_work_on_empty_deck(engine, monkeypatch):
+    state = engine.new('drellen')
+    state['deck'] = []
+    special = engine.catalog.specials[0]
+    def unexpected_shuffle(deck):
+        pytest.fail('Top insertion and removal must not shuffle')
+    monkeypatch.setattr(engine.rng, 'shuffle', unexpected_shuffle)
+    state = engine.apply(state, 'update_specials',
+                         {'add_card_ids': [special], 'remove_card_ids': [], 'placement': 'top'})
+    assert state['deck'] == [special]
+    state = engine.apply(state, 'update_specials', {'add_card_ids': [], 'remove_card_ids': [special]})
+    assert state['deck'] == [] and special_flags(engine, state, special)['available']
+
+
+@pytest.mark.parametrize('placement', ['bottom', '', None, True, [], {}])
+def test_specials_invalid_placement_is_atomic(engine, placement):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    before = copy.deepcopy(state)
+    with pytest.raises(DomainError):
+        engine.apply(state, 'update_specials', {'add_card_ids': [engine.catalog.specials[0]],
+                     'remove_card_ids': [], 'placement': placement})
+    assert state == before
+
+
+def test_specials_current_card_cannot_be_removed_even_if_present_in_deck(engine):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    special = engine.catalog.specials[0]
+    state = engine.apply(state, 'add_specials', {'card_ids': [special]})
+    engine._show(state, special)
+    before = copy.deepcopy(state)
+    assert not special_flags(engine, state, special)['removable']
+    with pytest.raises(DomainError):
+        engine.apply(state, 'update_specials', {'add_card_ids': [], 'remove_card_ids': [special]})
+    assert state == before
