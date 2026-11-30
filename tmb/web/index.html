@@ -39,13 +39,17 @@
         <div class="deck-note"><span class="icon" data-icon="cards"></span><span>ОСНОВНАЯ КОЛОДА<strong><span id="deck-count">0</span> <small>карт</small></strong></span></div>
         <button id="special-button" class="button tool" aria-label="Особые карты"><span class="icon" data-icon="special"></span><span class="tool-copy">Особые карты<small>Добавить или убрать</small></span></button>
         <button id="history-button" class="button tool" aria-label="История встреч"><span class="icon" data-icon="history"></span><span class="tool-copy">История встреч<small id="history-count">Пока нет записей</small></span></button>
+        <button id="rewards-button" class="button tool" aria-label="Награды"><span class="icon" data-icon="rewardAdd"></span><span class="tool-copy">Награды<small id="rewards-count">Пока нет наград</small></span></button>
       </aside>
       <section class="encounter-area" aria-label="Текущая встреча">
         <button id="current-card" class="flip-card" aria-label="Перевернуть текущую карту" aria-pressed="false"><span class="flip-inner"><img id="card-front" class="card-face" alt="Лицевая сторона встречи" draggable="false"><img id="card-back" class="card-face card-back" alt="Оборот встречи" draggable="false"></span></button>
         <div class="card-caption"><span id="card-title"></span><span class="flip-hint"><span class="icon" data-icon="flip"></span>Нажмите, чтобы перевернуть</span></div>
         <div class="encounter-actions"><button class="button primary" id="next-button"><span class="icon" data-icon="arrow"></span>Следующая встреча<span class="action-detail">+1 день</span></button><button class="button secondary" id="return-button"><span class="icon" data-icon="shuffle"></span>Замешать назад<span class="action-detail">+1 день / тот же день</span></button><button class="button ghost" id="replace-button"><span class="icon" data-icon="replace"></span>Заменить встречу<span class="action-detail">тот же день</span></button></div>
       </section>
-      <aside class="audio-tools"><button id="audio-button" class="audio-button" aria-label="Воспроизвести озвучку"><span class="icon" data-icon="play"></span></button><span id="audio-label">Озвучка встречи</span><small>Только на этом устройстве</small></aside>
+      <aside class="audio-tools">
+        <div class="audio-control"><button id="audio-button" class="audio-button" aria-label="Воспроизвести озвучку"><span class="icon" data-icon="play"></span></button><span id="audio-label">Озвучка встречи</span><small>Только на этом устройстве</small></div>
+        <div class="reward-control"><button id="reward-button" class="audio-button reward-button" data-mutation="true" aria-label="Добавить награду" aria-describedby="reward-help" aria-pressed="false"><span class="icon" data-icon="rewardAdd"></span></button><span id="reward-label">Добавить награду</span><small id="reward-help">Добавляет карту встречи в качестве награды</small></div>
+      </aside>
     </div>
   </main>
   <footer>Too Many Bones Companion. Никаких прав. Только обязанности.</footer>

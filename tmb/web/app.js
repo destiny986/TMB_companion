@@ -12,10 +12,13 @@ const paths = {
   replace:'M4 7h15 M15 3l4 4-4 4 M20 17H5 M9 13l-4 4 4 4',
   top:'M4 10h16v5H4z M4 18h16 M4 21h16 M12 2v6 M9 5l3 3 3-3',
   remove:'M5 3h10a2 2 0 0 1 2 2v5 M17 19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2 M12 14h10',
+  rewardAdd:'M5 4h10v5c0 4-2 6-5 6s-5-2-5-6V4z M5 6H2v3c0 2 1 3 4 3 M15 6h3v3c0 2-1 3-4 3 M10 15v5 M6 21h8 M21 4h6 M24 1v6',
+  rewardRemove:'M5 4h10v5c0 4-2 6-5 6s-5-2-5-6V4z M5 6H2v3c0 2 1 3 4 3 M15 6h3v3c0 2-1 3-4 3 M10 15v5 M6 21h8 M21 4h6',
 };
 function icon(name) {
   const node = document.createElement('span'); node.className = 'icon';
-  node.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.cards}"/></svg>`;
+  const viewBox = name === 'rewardAdd' || name === 'rewardRemove' ? '0 0 28 24' : '0 0 24 24';
+  node.innerHTML = `<svg viewBox="${viewBox}" aria-hidden="true"><path d="${paths[name] || paths.cards}"/></svg>`;
   return node;
 }
 document.querySelectorAll('[data-icon]').forEach(node => node.replaceChildren(icon(node.dataset.icon).firstChild));
@@ -35,6 +38,8 @@ function cardInfo(card) {
 let snapshot = null, connected = false, busy = false, selectedTyrant = null;
 let occurrence = null, socket = null, retry = 700, toastTimer;
 let specialFocus = null;
+let rewardFocus = null;
+let rewardToggleFocus = null, rewardListPosition = null;
 const audio = $('#narration');
 const dialog = $('#modal');
 const statuses = {played:'Разыграна',returned:'Возвращена',replaced:'Заменена'};
@@ -69,8 +74,14 @@ function toast(message) {
 function updateControls() {
   const disabled = !connected || busy || !snapshot;
   const focused = document.activeElement;
-  if (disabled && focused?.classList.contains('special-action')) {
+  if (disabled && focused?.matches('.special-row .special-action')) {
     specialFocus = {card:focused.closest('.special-row').dataset.cardId, action:focused.dataset.action};
+  }
+  if (disabled) {
+    rememberRewardFocus();
+    if (focused?.matches('#reward-button, #history-reward-button')) {
+      rewardToggleFocus = {button:focused, gameId:snapshot?.game?.id};
+    }
   }
   document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
   $('#special-button').disabled = disabled;
@@ -78,10 +89,11 @@ function updateControls() {
   document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true'
     || b.dataset.unavailable === 'true'
     || Number(b.dataset.minDay || 0) > (snapshot?.game?.day || 0));
+  document.querySelectorAll('[data-reward-navigation]').forEach(b => b.disabled = busy);
   const returnDayHelp = $('#return-day-help');
   if (returnDayHelp) returnDayHelp.hidden = (snapshot?.game?.day || 0) >= 4;
   const returnPending = busy && dialog.dataset.returnMode === 'true';
-  $('#modal-close').disabled = returnPending || (busy && dialog.dataset.specialMode === 'true');
+  $('#modal-close').disabled = returnPending || (busy && (dialog.dataset.specialMode === 'true' || !!dialog.dataset.rewardMode));
   const returnCancel = $('#return-cancel');
   if (returnCancel) returnCancel.disabled = returnPending;
   $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
@@ -92,6 +104,22 @@ function updateControls() {
     const target = buttons.find(b => b.dataset.action === specialFocus.action) || buttons[0];
     (target || $('#modal-close')).focus({preventScroll:true});
     specialFocus = null;
+  }
+  if (!disabled && rewardFocus && dialog.open && dialog.dataset.rewardMode === 'list') {
+    const rows = Array.from(dialog.querySelectorAll('.reward-row'));
+    const row = rows.find(r => r.dataset.cardId === rewardFocus.cardId)
+      || rows[Math.min(rewardFocus.index, rows.length - 1)];
+    (row?.querySelector(`[data-reward-action="${rewardFocus.action}"]`) || $('#modal-close')).focus({preventScroll:true});
+    rewardFocus = null;
+  }
+  if (!disabled && rewardToggleFocus) {
+    const {button, gameId} = rewardToggleFocus;
+    const active = document.activeElement;
+    if (snapshot.game?.id === gameId && button.isConnected && (!dialog.open || dialog.contains(button))
+        && (active === document.body || active === dialog || active === button)) {
+      button.focus({preventScroll:true});
+    }
+    rewardToggleFocus = null;
   }
 }
 function stopAudio() {
@@ -109,7 +137,9 @@ function applyState(next) {
   const oldGame = snapshot?.game?.id;
   snapshot = next;
   const game = snapshot.game;
-  if (oldGame && oldGame !== game?.id) dialog.close();
+  if (oldGame && oldGame !== game?.id) {
+    dialog.close(); rewardListPosition = null; rewardToggleFocus = null;
+  }
   $('#setup').hidden = !!game; $('#game').hidden = !game; $('#reset-button').hidden = !game;
   const route = game ? '/game' : '/';
   if (location.pathname !== route) history.replaceState(null, '', route);
@@ -123,6 +153,8 @@ function applyState(next) {
     $('#progress-value').classList.toggle('success', game.progress >= game.tyrant.progress);
     $('#deck-count').textContent = game.remaining_count;
     $('#history-count').textContent = game.history.length ? `Записей: ${game.history.length}` : 'Пока нет записей';
+    $('#rewards-count').textContent = game.rewards.length ? `Карт: ${game.rewards.length}` : 'Пока нет наград';
+    updateRewardButton($('#reward-button'), game.current.card.id, $('#reward-label'), $('#reward-help'));
     if (occurrence !== game.current.instance_id) {
       stopAudio(); occurrence = game.current.instance_id;
       $('#current-card').classList.remove('flipped'); $('#current-card').setAttribute('aria-pressed', 'false');
@@ -134,6 +166,13 @@ function applyState(next) {
     }
   } else { stopAudio(); occurrence = null; }
   if (dialog.open && dialog.dataset.specialMode === 'true' && game) renderSpecialCards();
+  if (dialog.open && dialog.dataset.rewardMode && game) {
+    if (dialog.dataset.rewardMode === 'list') renderRewards();
+    else if (dialog.dataset.rewardMode === 'card' && !hasReward(dialog.dataset.rewardCardId)) showRewards(true);
+    else if (dialog.dataset.rewardMode === 'history') {
+      updateRewardButton($('#history-reward-button'), dialog.dataset.rewardCardId);
+    }
+  }
   updateControls();
 }
 function uuid() {
@@ -171,7 +210,7 @@ async function command(kind, payload = {}, expected = capture()) {
     const result = await response.json();
     if (!response.ok) {
       if (result.state) applyState(result.state);
-      if (response.status === 409 && dialog.dataset.specialMode !== 'true') dialog.close();
+      if (response.status === 409 && dialog.dataset.specialMode !== 'true' && !dialog.dataset.rewardMode) dialog.close();
       toast(typeof result.detail === 'string' ? result.detail : 'Проверьте введенные данные.');
       return false;
     }
@@ -209,7 +248,10 @@ function openModal(title, wide = false) {
   $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
   delete dialog.dataset.returnMode;
   delete dialog.dataset.specialMode;
+  delete dialog.dataset.rewardMode;
+  delete dialog.dataset.rewardCardId;
   specialFocus = null;
+  rewardFocus = null;
   $('#modal-close').disabled = false;
   dialog.classList.toggle('history-view', wide);
   if (!dialog.open) dialog.showModal();
@@ -245,7 +287,7 @@ function chooseReturnMode() {
 }
 function dismissModal(event) {
   event?.preventDefault();
-  if (busy && (dialog.dataset.returnMode === 'true' || dialog.dataset.specialMode === 'true')) return;
+  if (busy && (dialog.dataset.returnMode === 'true' || dialog.dataset.specialMode === 'true' || dialog.dataset.rewardMode)) return;
   dialog.close();
 }
 $('#modal-close').onclick = dismissModal;
@@ -265,6 +307,109 @@ $('#audio-button').onclick = async () => {
   else { audio.currentTime = 0; try { await audio.play(); updateAudio(); } catch { toast('Не удалось воспроизвести озвучку. Проверьте звук и подключение.'); } }
 };
 audio.onended = updateAudio; audio.onpause = updateAudio; audio.onplay = updateAudio;
+
+function hasReward(cardId) {
+  return snapshot.game.rewards.some(card => card.id === cardId);
+}
+function updateRewardButton(button, cardId, label = null, help = null) {
+  const enabled = hasReward(cardId);
+  const text = enabled ? 'Убрать награду' : 'Добавить награду';
+  button.setAttribute('aria-label', text); button.title = text;
+  button.setAttribute('aria-pressed', String(enabled));
+  button.classList.toggle('reward-remove', enabled);
+  button.replaceChildren(icon(enabled ? 'rewardRemove' : 'rewardAdd'));
+  if (label) label.textContent = text;
+  else button.append(el('span', null, text));
+  if (help) help.textContent = enabled ? 'Убирает карту встречи из наград' : 'Добавляет карту встречи в качестве награды';
+}
+async function setReward(cardId, enabled) {
+  if (busy || !connected) return;
+  $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
+  await command('set_reward', {card_id:cardId, enabled});
+}
+$('#reward-button').onclick = () => {
+  const cardId = snapshot?.game?.current.card.id;
+  if (cardId) setReward(cardId, !hasReward(cardId));
+};
+
+function rememberRewardFocus() {
+  const focused = document.activeElement;
+  const row = focused?.closest('.reward-row');
+  if (row) rewardFocus = {cardId:row.dataset.cardId, action:focused.dataset.rewardAction,
+    index:Array.from(row.parentNode.children).indexOf(row)};
+}
+function renderRewards() {
+  const list = $('#rewards-list');
+  if (!list) return;
+  const cards = [...snapshot.game.rewards].reverse();
+  const signature = JSON.stringify(cards.map(card => card.id));
+  if (list.dataset.cards === signature) return;
+  const scroll = dialog.scrollTop;
+  rememberRewardFocus();
+  list.dataset.cards = signature; list.replaceChildren();
+  if (!cards.length) list.append(el('p', 'muted', 'Пока нет наград'));
+  cards.forEach(card => {
+    const {title, detail} = cardInfo(card);
+    const row = el('div', 'history-row reward-row'); row.dataset.cardId = card.id;
+    const open = el('button', 'reward-open'); open.type = 'button';
+    open.dataset.rewardAction = 'open'; open.dataset.rewardNavigation = 'true';
+    const text = el('span', 'history-text', title); text.append(el('small', null, detail));
+    open.append(text); open.onclick = () => showStoredCard(card, 'rewards');
+    const remove = el('button', 'special-action reward-remove'); remove.type = 'button';
+    remove.dataset.mutation = 'true'; remove.dataset.rewardAction = 'remove'; remove.dataset.action = 'remove';
+    remove.setAttribute('aria-label', `Убрать награду: ${title}`);
+    remove.title = 'Убрать награду'; remove.append(icon('rewardRemove'));
+    remove.onclick = () => setReward(card.id, false);
+    row.append(open, remove); list.append(row);
+  });
+  dialog.scrollTop = scroll;
+}
+function showRewards(restorePosition = false) {
+  if (!snapshot?.game) return;
+  const position = restorePosition && rewardListPosition?.gameId === snapshot.game.id ? rewardListPosition : null;
+  if (!restorePosition) rewardListPosition = null;
+  openModal('Награды'); dialog.dataset.rewardMode = 'list';
+  const list = el('div'); list.id = 'rewards-list'; $('#modal-content').append(list);
+  renderRewards();
+  if (position) {
+    dialog.scrollTop = position.scroll;
+    rewardFocus = {cardId:position.cardId, index:position.index, action:'open'};
+  }
+  updateControls();
+}
+$('#rewards-button').onclick = () => showRewards();
+
+function showStoredCard(card, source) {
+  const {title, detail} = cardInfo(card);
+  const reward = source === 'rewards';
+  if (reward) {
+    const rows = Array.from(dialog.querySelectorAll('.reward-row'));
+    rewardListPosition = {gameId:snapshot.game.id, cardId:card.id,
+      index:rows.findIndex(row => row.dataset.cardId === card.id), scroll:dialog.scrollTop};
+  }
+  openModal(title, true);
+  dialog.dataset.rewardMode = reward ? 'card' : 'history';
+  dialog.dataset.rewardCardId = card.id;
+  const back = el('button', 'back-link', reward ? '← К списку наград' : '← К списку встреч');
+  back.dataset.rewardNavigation = 'true'; back.onclick = reward ? () => showRewards(true) : showHistory;
+  const viewer = el('button', 'flip-card'); viewer.id = reward ? 'reward-card' : 'history-card';
+  viewer.setAttribute('aria-label', reward ? 'Перевернуть карту награды' : 'Перевернуть карту из истории');
+  viewer.setAttribute('aria-pressed', 'false');
+  const inner = el('span', 'flip-inner');
+  ['front','back'].forEach(side => {
+    const image = el('img', 'card-face' + (side === 'back' ? ' card-back' : ''));
+    image.src = card[side]; image.alt = title + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image);
+  });
+  viewer.append(inner); viewer.onclick = () => {
+    viewer.setAttribute('aria-pressed', String(viewer.classList.toggle('flipped')));
+  };
+  $('#modal-content').append(back, viewer, el('p', 'join-help', detail + ' · Нажмите на карту для переворота'));
+  const action = modalButton(reward ? 'Убрать награду' : '', () => setReward(card.id, reward ? false : !hasReward(card.id)), false, true);
+  if (reward) { action.classList.add('reward-remove'); action.prepend(icon('rewardRemove')); }
+  if (!reward) { action.id = 'history-reward-button'; updateRewardButton(action, card.id); }
+  updateControls();
+  dialog.scrollTop = 0; back.focus({preventScroll:true});
+}
 audio.onerror = () => { if (snapshot?.game) { updateAudio(); toast('Аудиофайл недоступен. Остальные функции игры работают.'); } };
 for (const side of ['front','back']) $(`#card-${side}`).onerror = () => toast('Не удалось загрузить изображение карты. Проверьте подключение к ПК.');
 
@@ -334,15 +479,7 @@ function showHistory() {
     const {title,detail} = cardInfo(item.card);
     const text = el('span','history-text',title); text.append(el('small',null,detail));
     row.append(el('span','history-day',`День ${item.day}`),text,el('span','history-status',statuses[item.status]));
-    row.onclick = () => {
-      openModal(title,true);
-      const back = el('button','back-link','← К списку встреч'); back.onclick = showHistory;
-      const viewer = el('button','flip-card'); viewer.id = 'history-card'; viewer.setAttribute('aria-label','Перевернуть карту из истории');
-      const inner = el('span','flip-inner');
-      ['front','back'].forEach(side => { const image = el('img','card-face' + (side === 'back' ? ' card-back' : '')); image.src=item.card[side]; image.alt=title + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image); });
-      viewer.append(inner); viewer.onclick = () => viewer.classList.toggle('flipped');
-      $('#modal-content').append(back,viewer,el('p','join-help',detail + ' · Нажмите на карту для переворота'));
-    };
+    row.onclick = () => showStoredCard(item.card, 'history');
     $('#modal-content').append(row);
   });
 }

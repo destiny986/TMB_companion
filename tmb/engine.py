@@ -24,7 +24,7 @@ class Engine:
         self.rng.shuffle(deck)
         state = {'id': str(uuid4()), 'tyrant_id': tyrant_id, 'day': 1, 'progress': 0,
                  'planned': {str(day): self.rng.choice(pool) for day, pool in self.catalog.starting.items()},
-                 'deck': deck, 'seen': [], 'added_specials': [], 'history': [], 'current': None}
+                 'deck': deck, 'seen': [], 'added_specials': [], 'history': [], 'rewards': [], 'current': None}
         self._show(state, state['planned']['1'])
         return state
 
@@ -64,6 +64,15 @@ class Engine:
             if counter not in ('day', 'progress') or type(delta) is not int or delta not in (-1, 1):
                 raise DomainError('Счетчик изменяется на +1 или −1.')
             state[counter] = max(1 if counter == 'day' else 0, state[counter] + delta)
+        elif kind == 'set_reward':
+            card_id, enabled = payload.get('card_id'), payload.get('enabled')
+            if not isinstance(card_id, str) or card_id not in self.catalog.cards or type(enabled) is not bool:
+                raise DomainError('Укажите существующую карту и состояние награды.')
+            rewards = state.setdefault('rewards', [])
+            if enabled and card_id not in rewards:
+                rewards.append(card_id)
+            elif not enabled and card_id in rewards:
+                rewards.remove(card_id)
         elif kind == 'add_specials':
             cards = payload.get('card_ids')
             if not isinstance(cards, list) or not cards or any(not isinstance(c, str) for c in cards):
@@ -142,6 +151,7 @@ class Engine:
                 'progress': state['progress'], 'current': {'instance_id': state['current']['instance_id'],
                 'card': card(state['current']['card_id'])}, 'remaining_count': len(state['deck']),
                 'history': [{'card': card(h['card_id']), 'day': h['day'], 'status': h['status']} for h in state['history']],
+                'rewards': [card(c) for c in state.get('rewards', [])],
                 'special_cards': [{'card': card(c), 'available': c in available,
                                   'added': c in state['added_specials'], 'removable': c in removable}
                                  for c in self.catalog.specials]}
@@ -150,8 +160,12 @@ class Engine:
         if state is None:
             return
         try:
+            rewards = state.get('rewards', [])
+            if (not isinstance(rewards, list) or any(not isinstance(c, str) for c in rewards)
+                    or len(rewards) != len(set(rewards))):
+                raise TypeError('Неверный список наград.')
             refs = {state['current']['card_id'], *state['deck'], *state['seen'],
-                    *state['planned'].values(), *state['added_specials'],
+                    *state['planned'].values(), *state['added_specials'], *rewards,
                     *(entry['card_id'] for entry in state['history'])}
             if state['tyrant_id'] not in self.catalog.tyrants:
                 raise ValueError('Неизвестный тиран в сохранении.')

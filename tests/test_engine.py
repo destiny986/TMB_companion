@@ -15,6 +15,75 @@ def engine():
     return Engine(Catalog.load(ROOT / 'Data'), random.Random(42))
 
 
+def test_rewards_accept_every_card_without_changing_game_or_rng(engine):
+    state = engine.new('drellen')
+    original = copy.deepcopy(state)
+    assert state['rewards'] == []
+    rng_before = engine.rng.getstate()
+    for card_id in engine.catalog.cards:
+        state = engine.apply(state, 'set_reward', {'card_id': card_id, 'enabled': True})
+    assert state['rewards'] == list(engine.catalog.cards)
+    assert {key: value for key, value in state.items() if key != 'rewards'} == {
+        key: value for key, value in original.items() if key != 'rewards'}
+    assert engine.rng.getstate() == rng_before
+    assert original['rewards'] == []
+    assert [card['id'] for card in engine.public(state)['rewards']] == list(engine.catalog.cards)
+
+
+def test_rewards_membership_is_idempotent_and_readding_moves_to_end(engine):
+    state = engine.new('drellen')
+    first, second = list(engine.catalog.cards)[:2]
+    for card_id in (first, first, second):
+        state = engine.apply(state, 'set_reward', {'card_id': card_id, 'enabled': True})
+    assert state['rewards'] == [first, second]
+    for _ in range(2):
+        state = engine.apply(state, 'set_reward', {'card_id': first, 'enabled': False})
+    assert state['rewards'] == [second]
+    state = engine.apply(state, 'set_reward', {'card_id': first, 'enabled': True})
+    assert state['rewards'] == [second, first]
+    # Advancing and returning the encounter must not consume its saved reward.
+    current = state['current']['card_id']
+    state = engine.apply(state, 'set_reward', {'card_id': current, 'enabled': True})
+    state = engine.apply(state, 'return', {})
+    assert current in state['rewards']
+
+
+@pytest.mark.parametrize('payload', [
+    {}, {'card_id': 'missing', 'enabled': True}, {'card_id': [], 'enabled': True},
+    {'enabled': True}, {'card_id': None, 'enabled': False},
+    {'card_id': 'current', 'enabled': 1}, {'card_id': 'current', 'enabled': 'true'},
+    {'card_id': 'current', 'enabled': None},
+])
+def test_invalid_reward_payload_is_atomic(engine, payload):
+    from tmb.engine import DomainError
+    state = engine.new('drellen')
+    before = copy.deepcopy(state)
+    if payload.get('card_id') == 'current':
+        payload = {**payload, 'card_id': state['current']['card_id']}
+    with pytest.raises(DomainError):
+        engine.apply(state, 'set_reward', payload)
+    assert state == before
+
+
+def test_legacy_save_starts_with_empty_rewards_without_rewriting(engine):
+    state = engine.new('drellen')
+    state.pop('rewards', None)
+    before = copy.deepcopy(state)
+    engine.validate_saved(state)
+    assert engine.public(state)['rewards'] == []
+    updated = engine.apply(state, 'set_reward', {'card_id': state['current']['card_id'], 'enabled': True})
+    assert updated['rewards'] == [state['current']['card_id']]
+    assert state == before
+
+
+@pytest.mark.parametrize('rewards', [None, {}, 'card', [None], [[]], ['missing'], ['duplicate', 'duplicate']])
+def test_saved_rewards_are_validated(engine, rewards):
+    state = engine.new('drellen')
+    state['rewards'] = [state['current']['card_id']] * 2 if rewards == ['duplicate', 'duplicate'] else rewards
+    with pytest.raises(ValueError):
+        engine.validate_saved(state)
+
+
 def test_real_catalog_has_complete_unique_cards(engine):
     c = engine.catalog
     assert len(c.cards) == 97

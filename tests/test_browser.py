@@ -157,8 +157,227 @@ def test_layout_switches_between_mobile_and_wide_at_1001(browser_app):
             audio = page.locator('.audio-tools').bounding_box()
             assert special['y'] == history['y']
             assert history['y'] + history['height'] <= card['y']
+            rewards = page.locator('#rewards-button').bounding_box()
+            assert history['y'] + history['height'] <= rewards['y']
+            assert rewards['y'] + rewards['height'] <= card['y']
+            assert rewards['x'] + rewards['width'] / 2 == pytest.approx(width / 2, abs=1)
             assert card['y'] + card['height'] <= audio['y']
             assert audio['y'] + audio['height'] <= actions['y']
+    page.close()
+
+
+def test_rewards_current_history_and_local_media(browser_app):
+    base, browser = browser_app
+    a, b = browser.new_page(), browser.new_page()
+    a.set_default_timeout(8000)
+    b.set_default_timeout(8000)
+    start_game(a, base)
+    b.goto(base)
+    expect(b.locator('#connection-status')).to_have_text('В сети')
+    before = a.request.get(base + '/api/state').json()
+    a.locator('#current-card').click()
+    a.locator('#audio-button').click()
+    a.wait_for_function("!document.querySelector('#narration').paused && document.querySelector('#narration').currentTime > 0")
+    toggle = a.get_by_role('button', name='Добавить награду', exact=True)
+    toggle.click()
+    expect(a.locator('#reward-button')).to_have_attribute('aria-pressed', 'true')
+    expect(b.locator('#reward-button')).to_have_attribute('aria-pressed', 'true')
+    expect(a.locator('#current-card')).to_have_class('flip-card flipped')
+    media = a.locator('#narration').evaluate('(audio) => ({paused:audio.paused, time:audio.currentTime, ended:audio.ended, ready:audio.readyState})')
+    assert not media['paused'] and media['time'] > 0, media
+    after = a.request.get(base + '/api/state').json()
+    assert after['game'] == {**before['game'], 'rewards': [before['game']['current']['card']]}
+    a.locator('#reward-button').click()
+    expect(b.locator('#reward-button')).to_have_attribute('aria-pressed', 'false')
+    state = a.request.get(base + '/api/state').json()
+    post_action(a, base, state, 'next')
+    expect(a.locator('#day-value')).to_have_text('2')
+    a.locator('#history-button').click()
+    a.locator('.history-row').first.click()
+    a.locator('#history-card').click()
+    a.locator('#modal').get_by_role('button', name='Добавить награду', exact=True).click()
+    expect(a.locator('#history-card')).to_have_class('flip-card flipped')
+    expect(a.locator('#modal').get_by_role('button', name='Убрать награду', exact=True)).to_be_enabled()
+    assert a.request.get(base + '/api/state').json()['game']['rewards'] == [before['game']['current']['card']]
+    a.locator('#modal').get_by_role('button', name='Убрать награду', exact=True).click()
+    expect(a.locator('#modal').get_by_role('button', name='Добавить награду', exact=True)).to_be_enabled()
+    expect(a.locator('#history-card')).to_have_class('flip-card flipped')
+    a.close(); b.close()
+
+
+@pytest.mark.parametrize('source', ['current', 'history'])
+def test_reward_toggle_keeps_keyboard_focus(browser_app, source):
+    base, browser = browser_app
+    page = browser.new_page()
+    start_game(page, base)
+    if source == 'history':
+        state = page.request.get(base + '/api/state').json()
+        post_action(page, base, state, 'next')
+        expect(page.locator('#day-value')).to_have_text('2')
+        page.locator('#history-button').click()
+        page.locator('.history-row').first.click()
+    toggle = page.locator('#reward-button' if source == 'current' else '#history-reward-button')
+    toggle.focus()
+    page.keyboard.press('Space')
+    expect(toggle).to_have_attribute('aria-pressed', 'true')
+    expect(toggle).to_be_enabled()
+    expect(toggle).to_be_focused()
+    # Do not reclaim focus if the user moves to another control during a request.
+    pending = []
+    page.route('**/api/actions', lambda route: pending.append(route), times=1)
+    page.keyboard.press('Space')
+    expect(toggle).to_be_disabled()
+    other = page.locator('#audio-button' if source == 'current' else '#history-card')
+    other.focus()
+    pending[0].continue_()
+    expect(toggle).to_be_enabled()
+    expect(other).to_be_focused()
+    page.close()
+
+
+def test_rewards_list_viewer_and_remote_updates(browser_app):
+    base, browser = browser_app
+    a = browser.new_page(viewport={'width': 390, 'height': 844})
+    b = browser.new_page()
+    a.set_default_timeout(8000)
+    errors = []
+    a.on('pageerror', lambda error: errors.append(str(error)))
+    start_game(a, base)
+    b.goto(base)
+    a.locator('#rewards-button').click()
+    expect(a.locator('#rewards-list').get_by_text('Пока нет наград', exact=True)).to_be_visible()
+    state = a.request.get(base + '/api/state').json()
+    first = state['game']['current']['card']
+    state = post_action(b, base, state, 'set_reward', {'card_id': first['id'], 'enabled': True})
+    state = post_action(b, base, state, 'next')
+    second = state['game']['current']['card']
+    state = post_action(b, base, state, 'set_reward', {'card_id': second['id'], 'enabled': True})
+    rows = a.locator('.reward-row')
+    expect(rows).to_have_count(2)
+    expect(rows.first.locator('.history-text')).to_contain_text(second['game_name'])
+    assert a.locator('.history-day, .history-status').count() == 0
+    rows.first.locator('.reward-open').click()
+    a.locator('#reward-card').click()
+    state = post_action(b, base, state, 'counter', {'counter': 'progress', 'delta': 1})
+    expect(a.locator('#progress-value')).to_have_text('1')
+    expect(a.locator('#reward-card')).to_have_class('flip-card flipped')
+    state = post_action(b, base, state, 'set_reward', {'card_id': second['id'], 'enabled': False})
+    expect(a.locator('#modal-title')).to_have_text('Награды')
+    expect(rows).to_have_count(1)
+    rows.first.locator('.reward-open').click()
+    a.locator('#modal').get_by_role('button', name='Убрать награду', exact=True).click()
+    expect(a.locator('#modal-title')).to_have_text('Награды')
+    expect(a.locator('#rewards-list').get_by_text('Пока нет наград', exact=True)).to_be_visible()
+    # Row removal is independent of opening the card.
+    state = a.request.get(base + '/api/state').json()
+    state = post_action(b, base, state, 'set_reward', {'card_id': first['id'], 'enabled': True})
+    rows.first.get_by_role('button', name='Убрать награду', exact=False).click()
+    expect(rows).to_have_count(0)
+    expect(a.locator('#modal-title')).to_have_text('Награды')
+    a.get_by_role('button', name='Закрыть окно').click()
+    a.reload()
+    a.locator('#rewards-button').click()
+    expect(a.locator('#rewards-list').get_by_text('Пока нет наград', exact=True)).to_be_visible()
+    assert not errors
+    a.close(); b.close()
+
+
+def test_rewards_errors_conflicts_and_mutation_lock(browser_app):
+    base, browser = browser_app
+    page = browser.new_page(viewport={'width': 390, 'height': 600})
+    page.set_default_timeout(8000)
+    page.add_init_script('window.wslist=[];window.WebSocket=class extends WebSocket{constructor(...args){super(...args);wslist.push(this)}}')
+    start_game(page, base)
+    page.locator('#reward-button').click()
+    expect(page.locator('#reward-button')).to_have_attribute('aria-pressed', 'true')
+    page.locator('#rewards-button').click()
+    page.locator('.reward-open').click()
+    page.locator('#reward-card').click()
+    remove = page.locator('#modal').get_by_role('button', name='Убрать награду', exact=True)
+    pending = []
+    page.route('**/api/actions', lambda route: pending.append(route), times=1)
+    remove.click()
+    expect(remove).to_be_disabled()
+    expect(page.locator('#modal-close')).to_be_disabled()
+    page.keyboard.press('Escape')
+    expect(page.locator('#modal')).to_be_visible()
+    pending[0].fulfill(status=503, content_type='application/json', body=json.dumps({'detail': 'Ошибка сохранения'}))
+    expect(page.locator('#modal-status')).to_contain_text('Ошибка сохранения')
+    expect(remove).to_be_enabled()
+    expect(page.locator('#reward-card')).to_have_class('flip-card flipped')
+    def conflict(route):
+        state = page.request.get(base + '/api/state').json()
+        post_action(page, base, state, 'counter', {'counter': 'progress', 'delta': 1})
+        route.continue_()
+    page.route('**/api/actions', conflict, times=1)
+    remove.click()
+    expect(page.locator('#modal-status')).to_contain_text('Игра уже изменилась')
+    expect(page.locator('#reward-card')).to_have_class('flip-card flipped')
+    page.evaluate('wslist[wslist.length-1].close()')
+    expect(page.locator('#connection-status')).to_have_text('Переподключение…')
+    expect(remove).to_be_disabled()
+    expect(page.locator('#connection-status')).to_have_text('В сети')
+    expect(remove).to_be_enabled()
+    remove.click()
+    expect(page.locator('#modal-title')).to_have_text('Награды')
+    page.close()
+
+
+def test_rewards_scroll_focus_long_titles_and_reset(browser_app):
+    from tmb.catalog import Catalog
+    base, browser = browser_app
+    page = browser.new_page(viewport={'width': 390, 'height': 600})
+    start_game(page, base)
+    state = page.request.get(base + '/api/state').json()
+    cards = list(Catalog.load(ROOT / 'Data').cards.values())[:20]
+    for card in cards:
+        state = post_action(page, base, state, 'set_reward', {'card_id': card.id, 'enabled': True})
+    page.locator('#rewards-button').click()
+    rows = page.locator('.reward-row')
+    expect(rows).to_have_count(20)
+    remove = rows.nth(5).get_by_role('button', name='Убрать награду', exact=False)
+    remove.focus()
+    scroll = page.locator('#modal').evaluate('(node) => node.scrollTop')
+    state = post_action(page, base, state, 'counter', {'counter': 'progress', 'delta': 1})
+    expect(page.locator('#progress-value')).to_have_text('1')
+    expect(remove).to_be_focused()
+    assert page.locator('#modal').evaluate('(node) => node.scrollTop') == scroll
+    removed_id = rows.nth(5).get_attribute('data-card-id')
+    remove.click()
+    expect(rows).to_have_count(19)
+    expect(rows.nth(5).get_by_role('button', name='Убрать награду', exact=False)).to_be_focused()
+    assert removed_id not in rows.evaluate_all('(rows) => rows.map(row => row.dataset.cardId)')
+    opening = rows.nth(14).locator('.reward-open')
+    opening.scroll_into_view_if_needed()
+    opening.focus()
+    scroll = page.locator('#modal').evaluate('(node) => node.scrollTop')
+    opening.click()
+    back = page.get_by_role('button', name='← К списку наград', exact=True)
+    expect(back).to_be_focused()
+    back.click()
+    expect(opening).to_be_focused()
+    assert page.locator('#modal').evaluate('(node) => node.scrollTop') == scroll
+    card_id = rows.nth(14).get_attribute('data-card-id')
+    opening.click()
+    state = page.request.get(base + '/api/state').json()
+    post_action(page, base, state, 'set_reward', {'card_id': card_id, 'enabled': False})
+    expect(page.locator('#modal-title')).to_have_text('Награды')
+    expect(rows).to_have_count(18)
+    expect(rows.nth(14).locator('.reward-open')).to_be_focused()
+    assert page.locator('#modal').evaluate('(node) => node.scrollTop') == scroll
+    ARTIFACTS.mkdir(exist_ok=True)
+    for width in (320, 390, 1440):
+        page.set_viewport_size({'width': width, 'height': 844})
+        page.locator('#modal').evaluate('(node) => node.scrollTop = 0')
+        assert page.locator('#modal').evaluate('(node) => node.scrollWidth <= node.clientWidth')
+        page.screenshot(path=str(ARTIFACTS / f'rewards-list-{width}.png'), full_page=True)
+    rows.first.locator('.reward-open').click()
+    page.locator('#modal').get_by_role('button', name='Убрать награду', exact=True).scroll_into_view_if_needed()
+    page.locator('#reward-card img').evaluate_all('(images) => Promise.all(images.map(image => image.decode()))')
+    page.screenshot(path=str(ARTIFACTS / 'reward-viewer.png'), full_page=True, animations='disabled')
+    state = page.request.get(base + '/api/state').json()
+    post_action(page, base, state, 'reset')
+    expect(page.locator('#modal')).not_to_be_visible()
     page.close()
 
 

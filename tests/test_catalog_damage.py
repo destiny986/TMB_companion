@@ -16,7 +16,7 @@ def test_orphan_back_or_audio_is_rejected_with_filename(tmp_path):
         Catalog.load(tmp_path)
 
 
-@pytest.mark.parametrize('field',['current','deck','planned','seen','history','added_specials'])
+@pytest.mark.parametrize('field',['current','deck','planned','seen','history','added_specials','rewards'])
 def test_saved_card_references_are_validated_before_serving(tmp_path,field):
     from tmb.app import create_app
     from tmb.catalog import Catalog

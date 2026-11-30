@@ -26,6 +26,87 @@ def create(client):
     return response.json()
 
 
+def test_rewards_are_shared_durable_and_do_not_change_other_game_fields(app, tmp_path):
+    from copy import deepcopy
+    from tmb.app import create_app
+    with TestClient(app) as client:
+        state = create(client)
+        card = state['game']['current']['card']
+        before = deepcopy(app.state.service.read_internal()['game'])
+        command = {**meta(state), 'kind': 'set_reward',
+                   'payload': {'card_id': card['id'], 'enabled': True}}
+        with client.websocket_connect('/ws') as a, client.websocket_connect('/ws') as b:
+            assert a.receive_json() == b.receive_json() == state
+            response = client.post('/api/actions', json=command)
+            assert response.status_code == 200
+            after = response.json()
+            assert after['game']['rewards'] == [card]
+            assert a.receive_json() == b.receive_json() == after
+        expected = {**before, 'rewards': [card['id']]}
+        assert app.state.service.read_internal()['game'] == expected
+        assert client.post('/api/actions', json=command).json() == after
+        stale = client.post('/api/actions', json={**meta(state), 'kind': 'set_reward',
+            'payload': {'card_id': card['id'], 'enabled': False}})
+        assert stale.status_code == 409 and stale.json()['state'] == after
+        for payload in ({'card_id': 'missing', 'enabled': True},
+                        {'card_id': card['id'], 'enabled': 1}):
+            invalid = client.post('/api/actions', json={**meta(after), 'kind': 'set_reward', 'payload': payload})
+            assert invalid.status_code == 422
+        assert client.get('/api/state').json() == after
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3', adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json() == after
+        assert client.post('/api/actions', json=command).json() == after
+        removed = client.post('/api/actions', json={**meta(after), 'kind': 'set_reward',
+            'payload': {'card_id': card['id'], 'enabled': False}}).json()
+        assert removed['game']['rewards'] == []
+        assert client.app.state.service.read_internal()['game'] == before
+        added = client.post('/api/actions', json={**meta(removed), 'kind': 'set_reward',
+            'payload': {'card_id': card['id'], 'enabled': True}}).json()
+        client.post('/api/actions', json={**meta(added), 'kind': 'reset'})
+        assert create(client)['game']['rewards'] == []
+
+
+def test_legacy_save_rewards_are_read_without_rewrite_then_saved(app, tmp_path):
+    import json
+    import sqlite3
+    from tmb.app import create_app
+    with TestClient(app) as client:
+        state = create(client)
+        legacy = app.state.service.read_internal()['game']
+        legacy.pop('rewards', None)
+    with sqlite3.connect(tmp_path / 'game.sqlite3') as db:
+        db.execute('UPDATE state SET game=? WHERE id=1', (json.dumps(legacy),))
+    with TestClient(create_app(ROOT / 'Data', tmp_path / 'game.sqlite3', adapters_provider=lambda: [])) as client:
+        assert client.get('/api/state').json()['game']['rewards'] == []
+        assert client.app.state.service.read_internal()['game'] == legacy
+        response = client.post('/api/actions', json={**meta(state), 'kind': 'set_reward',
+            'payload': {'card_id': legacy['current']['card_id'], 'enabled': True}})
+        assert response.status_code == 200
+        assert len(response.json()['game']['rewards']) == 1
+
+
+def test_reward_save_failure_rolls_back_membership_and_receipt(app, monkeypatch):
+    import sqlite3
+    with TestClient(app) as client:
+        state = create(client)
+        original_connect = app.state.service._connect
+        def denying_connection():
+            db = original_connect()
+            db.set_authorizer(lambda operation, table, *args:
+                sqlite3.SQLITE_DENY if operation == sqlite3.SQLITE_INSERT and table == 'receipts'
+                else sqlite3.SQLITE_OK)
+            return db
+        monkeypatch.setattr(app.state.service, '_connect', denying_connection)
+        command = {**meta(state), 'kind': 'set_reward',
+            'payload': {'card_id': state['game']['current']['card']['id'], 'enabled': True}}
+        assert client.post('/api/actions', json=command).status_code == 503
+        assert client.get('/api/state').json() == state
+        monkeypatch.setattr(app.state.service, '_connect', original_connect)
+        response = client.post('/api/actions', json=command)
+        assert response.status_code == 200
+        assert len(response.json()['game']['rewards']) == 1
+
+
 def test_persistence_routes_and_private_deck(app, tmp_path):
     with TestClient(app) as client:
         assert client.get('/game', follow_redirects=False).status_code == 307
