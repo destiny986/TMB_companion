@@ -5,16 +5,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 $tmbPython = Join-Path $PSScriptRoot 'venv/Scripts/python.exe'
-if (-not (Test-Path -LiteralPath $tmbPython)) {
-    py -3 -m venv (Join-Path $PSScriptRoot 'venv')
-    if ($LASTEXITCODE -ne 0) { throw 'Python 3.11+ is required.' }
-}
-& $tmbPython -c 'import importlib.util,sys; sys.exit(0 if all(map(importlib.util.find_spec,sys.argv[1:])) else 1)' fastapi uvicorn websockets segno
-if ($LASTEXITCODE -ne 0) {
-    & $tmbPython -m pip install -r (Join-Path $PSScriptRoot 'requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed.' }
-}
-$tmbArguments = @((Join-Path $PSScriptRoot 'main.py'), '--port', $Port)
+$tmbArguments = @((Join-Path $PSScriptRoot 'serve_game.py'), '--port', $Port)
 if ($NoBrowser) { $tmbArguments += '--no-browser' }
-& $tmbPython @tmbArguments
+if (Test-Path -LiteralPath $tmbPython) {
+    & $tmbPython @tmbArguments
+} else {
+    & py -3 @tmbArguments
+}
 exit $LASTEXITCODE
