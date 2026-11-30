@@ -12,8 +12,7 @@
 <body>
   <header class="topbar">
     <a class="brand" href="/" aria-label="Too Many Bones — главная">
-      <span class="brand-mark" aria-hidden="true">✦</span>
-      <span>TOO MANY BONES<small>КОМПАНЬОН ПРИКЛЮЧЕНИЯ</small></span>
+      <img class="brand-logo" src="/system/main_logo.png" alt="Too Many Bones Companion" width="2172" height="724">
     </a>
     <div class="header-actions">
       <span class="connection"><i id="connection-dot"></i><span id="connection-status" role="status">Подключение…</span></span>
@@ -29,25 +28,33 @@
   </main>
 
   <main id="game" hidden>
-    <div class="adventure-line"><span class="eyebrow">ТЕКУЩЕЕ ПРИКЛЮЧЕНИЕ</span><h1 id="tyrant-name"></h1></div>
+    <div class="adventure-line"><span class="eyebrow">ТИРАН ЭТОГО ПРИКЛЮЧЕНИЯ</span><h1 id="tyrant-name"></h1></div>
     <div class="counters">
       <section class="counter" aria-label="Счетчик дней"><span class="counter-label">ДЕНЬ ПУТЕШЕСТВИЯ</span><div class="counter-control"><button class="counter-button" data-counter="day" data-delta="-1" aria-label="Уменьшить день">−</button><div><strong id="day-value">1</strong><span id="day-target" class="target"></span></div><button class="counter-button" data-counter="day" data-delta="1" aria-label="Увеличить день">+</button></div></section>
       <div class="counter-divider"></div>
       <section class="counter" aria-label="Счетчик прогресса"><span class="counter-label">ОЧКИ ПРОГРЕССА</span><div class="counter-control"><button class="counter-button" data-counter="progress" data-delta="-1" aria-label="Уменьшить прогресс">−</button><div><strong id="progress-value">0</strong><span id="progress-target" class="target"></span></div><button class="counter-button" data-counter="progress" data-delta="1" aria-label="Увеличить прогресс">+</button></div></section>
     </div>
     <div class="game-layout">
-      <aside class="left-tools"><div class="deck-note"><span class="icon" data-icon="cards"></span><span>ОСНОВНАЯ КОЛОДА<strong><span id="deck-count">0</span> <small>карт</small></strong></span></div><button id="special-button" class="button tool" aria-label="Добавить особые карты"><span class="icon" data-icon="shuffle"></span><span>Особые карты<small>Добавить в колоду</small></span><span class="tool-arrow">↗</span></button><button id="history-button" class="button tool" aria-label="История встреч"><span class="icon" data-icon="history"></span><span>История встреч<small id="history-count">Пока нет записей</small></span><span class="tool-arrow">↗</span></button></aside>
+      <aside class="left-tools">
+        <div class="deck-note"><span class="icon" data-icon="cards"></span><span>ОСНОВНАЯ КОЛОДА<strong><span id="deck-count">0</span> <small>карт</small></strong></span></div>
+        <button id="special-button" class="button tool" aria-label="Особые карты"><span class="icon" data-icon="special"></span><span class="tool-copy">Особые карты<small>Добавить или убрать</small></span></button>
+        <button id="history-button" class="button tool" aria-label="История встреч"><span class="icon" data-icon="history"></span><span class="tool-copy">История встреч<small id="history-count">Пока нет записей</small></span></button>
+        <button id="rewards-button" class="button tool" aria-label="Награды"><span class="icon" data-icon="rewardAdd"></span><span class="tool-copy">Награды<small id="rewards-count">Пока нет наград</small></span></button>
+      </aside>
       <section class="encounter-area" aria-label="Текущая встреча">
         <button id="current-card" class="flip-card" aria-label="Перевернуть текущую карту" aria-pressed="false"><span class="flip-inner"><img id="card-front" class="card-face" alt="Лицевая сторона встречи" draggable="false"><img id="card-back" class="card-face card-back" alt="Оборот встречи" draggable="false"></span></button>
         <div class="card-caption"><span id="card-title"></span><span class="flip-hint"><span class="icon" data-icon="flip"></span>Нажмите, чтобы перевернуть</span></div>
-        <div class="encounter-actions"><button class="button primary" id="next-button"><span class="icon" data-icon="arrow"></span>Следующая встреча<span class="action-detail">+1 день</span></button><button class="button secondary" id="return-button"><span class="icon" data-icon="shuffle"></span>Замешать назад<span class="action-detail">+1 день</span></button><button class="button ghost" id="replace-button"><span class="icon" data-icon="replace"></span>Заменить встречу<span class="action-detail">тот же день</span></button></div>
+        <div class="encounter-actions"><button class="button primary" id="next-button"><span class="icon" data-icon="arrow"></span>Следующая встреча<span class="action-detail">+1 день</span></button><button class="button secondary" id="return-button"><span class="icon" data-icon="shuffle"></span>Замешать назад<span class="action-detail">+1 день / тот же день</span></button><button class="button ghost" id="replace-button"><span class="icon" data-icon="replace"></span>Заменить встречу<span class="action-detail">тот же день</span></button></div>
       </section>
-      <aside class="audio-tools"><button id="audio-button" class="audio-button" aria-label="Воспроизвести озвучку"><span class="icon" data-icon="play"></span></button><span id="audio-label">Озвучка встречи</span><small>Только на этом устройстве</small></aside>
+      <aside class="audio-tools">
+        <div class="audio-control"><button id="audio-button" class="audio-button" aria-label="Воспроизвести озвучку"><span class="icon" data-icon="play"></span></button><span id="audio-label">Озвучка встречи</span><small>Только на этом устройстве</small></div>
+        <div class="reward-control"><button id="reward-button" class="audio-button reward-button" data-mutation="true" aria-label="Добавить награду" aria-describedby="reward-help" aria-pressed="false"><span class="icon" data-icon="rewardAdd"></span></button><span id="reward-label">Добавить награду</span><small id="reward-help">Добавляет карту встречи в качестве награды</small></div>
+      </aside>
     </div>
   </main>
-  <footer><span>TOO MANY BONES</span><span>Одна команда. Одно приключение.</span><span>ЛОКАЛЬНАЯ ИГРА</span></footer>
+  <footer>Too Many Bones Companion. Никаких прав. Только обязанности.</footer>
   <audio id="narration" preload="none"></audio>
-  <dialog id="modal"><div class="dialog-card"><div class="dialog-heading"><h2 id="modal-title"></h2><button id="modal-close" class="close-button" aria-label="Закрыть окно">×</button></div><div id="modal-content"></div><div id="modal-actions" class="modal-actions"></div></div></dialog>
+  <dialog id="modal"><div class="dialog-card"><div class="dialog-heading"><h2 id="modal-title"></h2><button id="modal-close" class="close-button" aria-label="Закрыть окно">×</button></div><div id="modal-content"></div><p id="modal-status" class="dialog-copy" role="alert" hidden></p><div id="modal-actions" class="modal-actions"></div></div></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

@@ -33,7 +33,7 @@ class CreateCommand(CommandMeta):
 
 
 class ActionCommand(CommandMeta):
-    kind: Literal['counter', 'next', 'return', 'replace', 'add_specials', 'reset']
+    kind: Literal['counter', 'next', 'return', 'return_same_day', 'replace', 'add_specials', 'update_specials', 'set_reward', 'reset']
     payload: dict = Field(default_factory=dict)
 
 
@@ -166,4 +166,5 @@ def create_app(data_dir: Path, db_path: Path, port=8000, adapters_provider=None)
         return Response(status_code=204)
 
     app.mount('/static', StaticFiles(directory=WEB, check_dir=False), name='static')
+    app.mount('/system', StaticFiles(directory=data_dir / 'system', check_dir=False), name='system')
     return app

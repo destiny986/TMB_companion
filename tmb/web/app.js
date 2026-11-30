@@ -1,20 +1,6 @@
+import {icon} from './icons.js';
+
 const $ = (selector) => document.querySelector(selector);
-const paths = {
-  qr:'M3 3h6v6H3z M15 3h6v6h-6z M3 15h6v6H3z M15 15h2v2h-2z M19 15h2v6h-6v-2',
-  reset:'M4 10a8 8 0 1 1 1 8 M4 4v6h6',
-  cards:'M6 5l12-2 3 16-12 2z M6 8H3v13h4',
-  arrow:'M4 12h16 M14 6l6 6-6 6',
-  shuffle:'M3 6h3c5 0 7 12 12 12h3 M17 14l4 4-4 4 M3 18h3c2 0 4-2 5-5 M14 8c1-1 2-2 4-2h3 M17 2l4 4-4 4',
-  history:'M4 8a9 9 0 1 1-1 8 M4 3v5h5 M12 7v6l4 2',
-  flip:'M5 5h14v14H5z M1 12h4 M19 12h4 M8 2l-3 3 3 3 M16 16l3 3-3 3',
-  play:'M9 5l11 7-11 7z', stop:'M7 7h10v10H7z',
-  replace:'M4 7h15 M15 3l4 4-4 4 M20 17H5 M9 13l-4 4 4 4',
-};
-function icon(name) {
-  const node = document.createElement('span'); node.className = 'icon';
-  node.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.cards}"/></svg>`;
-  return node;
-}
 document.querySelectorAll('[data-icon]').forEach(node => node.replaceChildren(icon(node.dataset.icon).firstChild));
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -22,25 +8,99 @@ function el(tag, className, text) {
   if (text !== undefined) node.textContent = text;
   return node;
 }
+function cardInfo(card) {
+  return {
+    title: card.game_name || card.name,
+    detail: card.expansion + (card.game_name ? ` · ${card.name}` : ''),
+  };
+}
 
 let snapshot = null, connected = false, busy = false, selectedTyrant = null;
 let occurrence = null, socket = null, retry = 700, toastTimer;
+let specialFocus = null;
+let rewardFocus = null;
+let rewardToggleFocus = null, rewardListPosition = null;
 const audio = $('#narration');
 const dialog = $('#modal');
 const statuses = {played:'Разыграна',returned:'Возвращена',replaced:'Заменена'};
 
+// Some iPad browsers keep the flip layer at its old painted size after rotation.
+// Rebuild that layer after layout settles, without replacing images or flipping it.
+const currentCard = $('#current-card');
+let cardPaintSize = null, cardPaintFrame;
+new ResizeObserver(([entry]) => {
+  const {width, height} = entry.contentRect;
+  if (!width || !height) { cardPaintSize = null; return; }
+  const previous = cardPaintSize;
+  cardPaintSize = {width, height};
+  if (!previous || (previous.width === width && previous.height === height)) return;
+  cancelAnimationFrame(cardPaintFrame);
+  cardPaintFrame = requestAnimationFrame(() => {
+    if ($('#game').hidden) return;
+    const inner = currentCard.querySelector('.flip-inner');
+    inner.style.display = 'none';
+    void inner.offsetWidth;
+    inner.style.removeProperty('display');
+  });
+}).observe(currentCard);
+
 function toast(message) {
   $('#toast').textContent = message; $('#toast').hidden = false;
+  if (dialog.open) {
+    $('#modal-status').textContent = message; $('#modal-status').hidden = false;
+  }
   clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').hidden = true, 6500);
 }
 function updateControls() {
   const disabled = !connected || busy || !snapshot;
+  const focused = document.activeElement;
+  if (disabled && focused?.matches('.special-row .special-action')) {
+    specialFocus = {card:focused.closest('.special-row').dataset.cardId, action:focused.dataset.action};
+  }
+  if (disabled) {
+    rememberRewardFocus();
+    if (focused?.matches('#reward-button, #history-reward-button')) {
+      rewardToggleFocus = {button:focused, gameId:snapshot?.game?.id};
+    }
+  }
   document.querySelectorAll('.counter-button, #next-button, #return-button, #replace-button, #reset-button').forEach(b => b.disabled = disabled);
   $('#special-button').disabled = disabled;
   $('#create-button').disabled = disabled || !selectedTyrant;
-  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled);
+  document.querySelectorAll('[data-mutation]').forEach(b => b.disabled = disabled || b.dataset.unchanged === 'true'
+    || b.dataset.unavailable === 'true'
+    || Number(b.dataset.minDay || 0) > (snapshot?.game?.day || 0));
+  document.querySelectorAll('[data-reward-navigation]').forEach(b => b.disabled = busy);
+  const returnDayHelp = $('#return-day-help');
+  if (returnDayHelp) returnDayHelp.hidden = (snapshot?.game?.day || 0) >= 4;
+  const returnPending = busy && dialog.dataset.returnMode === 'true';
+  $('#modal-close').disabled = returnPending || (busy && (dialog.dataset.specialMode === 'true' || !!dialog.dataset.rewardMode));
+  const returnCancel = $('#return-cancel');
+  if (returnCancel) returnCancel.disabled = returnPending;
   $('#connection-status').textContent = connected ? 'В сети' : 'Переподключение…';
   $('#connection-dot').classList.toggle('online', connected);
+  if (!disabled && specialFocus && dialog.open && dialog.dataset.specialMode === 'true') {
+    const row = Array.from(dialog.querySelectorAll('.special-row')).find(r => r.dataset.cardId === specialFocus.card);
+    const buttons = Array.from(row?.querySelectorAll('.special-action') || []).filter(b => !b.disabled);
+    const target = buttons.find(b => b.dataset.action === specialFocus.action) || buttons[0];
+    (target || $('#modal-close')).focus({preventScroll:true});
+    specialFocus = null;
+  }
+  if (!disabled && rewardFocus && dialog.open && dialog.dataset.rewardMode === 'list') {
+    const rows = Array.from(dialog.querySelectorAll('.reward-row'));
+    const row = rows.find(r => r.dataset.cardId === rewardFocus.cardId)
+      || rows[Math.min(rewardFocus.index, rows.length - 1)];
+    (row?.querySelector(`[data-reward-action="${rewardFocus.action}"]`) || $('#modal-close')).focus({preventScroll:true});
+    rewardFocus = null;
+  }
+  if (!disabled && rewardToggleFocus) {
+    const {button, gameId} = rewardToggleFocus;
+    const active = document.activeElement;
+    if (snapshot.game?.id === gameId && button.isConnected && (!dialog.open || dialog.contains(button))
+        && (active === document.body || active === dialog || active === button)) {
+      button.focus({preventScroll:true});
+    }
+    rewardToggleFocus = null;
+  }
 }
 function stopAudio() {
   audio.pause(); audio.currentTime = 0; updateAudio();
@@ -57,7 +117,9 @@ function applyState(next) {
   const oldGame = snapshot?.game?.id;
   snapshot = next;
   const game = snapshot.game;
-  if (oldGame && oldGame !== game?.id) dialog.close();
+  if (oldGame && oldGame !== game?.id) {
+    dialog.close(); rewardListPosition = null; rewardToggleFocus = null;
+  }
   $('#setup').hidden = !!game; $('#game').hidden = !game; $('#reset-button').hidden = !game;
   const route = game ? '/game' : '/';
   if (location.pathname !== route) history.replaceState(null, '', route);
@@ -71,6 +133,8 @@ function applyState(next) {
     $('#progress-value').classList.toggle('success', game.progress >= game.tyrant.progress);
     $('#deck-count').textContent = game.remaining_count;
     $('#history-count').textContent = game.history.length ? `Записей: ${game.history.length}` : 'Пока нет записей';
+    $('#rewards-count').textContent = game.rewards.length ? `Карт: ${game.rewards.length}` : 'Пока нет наград';
+    updateRewardButton($('#reward-button'), game.current.card.id, $('#reward-label'), $('#reward-help'));
     if (occurrence !== game.current.instance_id) {
       stopAudio(); occurrence = game.current.instance_id;
       $('#current-card').classList.remove('flipped'); $('#current-card').setAttribute('aria-pressed', 'false');
@@ -81,6 +145,14 @@ function applyState(next) {
       audio.src = game.current.card.audio;
     }
   } else { stopAudio(); occurrence = null; }
+  if (dialog.open && dialog.dataset.specialMode === 'true' && game) renderSpecialCards();
+  if (dialog.open && dialog.dataset.rewardMode && game) {
+    if (dialog.dataset.rewardMode === 'list') renderRewards();
+    else if (dialog.dataset.rewardMode === 'card' && !hasReward(dialog.dataset.rewardCardId)) showRewards(true);
+    else if (dialog.dataset.rewardMode === 'history') {
+      updateRewardButton($('#history-reward-button'), dialog.dataset.rewardCardId);
+    }
+  }
   updateControls();
 }
 function uuid() {
@@ -118,14 +190,17 @@ async function command(kind, payload = {}, expected = capture()) {
     const result = await response.json();
     if (!response.ok) {
       if (result.state) applyState(result.state);
-      if (response.status === 409) dialog.close();
+      if (response.status === 409 && dialog.dataset.specialMode !== 'true' && !dialog.dataset.rewardMode) dialog.close();
       toast(typeof result.detail === 'string' ? result.detail : 'Проверьте введенные данные.');
       return false;
     }
     applyState(result); return true;
   } catch {
     toast('Нет ответа от сервера. Состояние будет обновлено после подключения; не повторяйте действие, пока не проверите экран.');
-    try { const response = await fetch('/api/state'); if (response.ok) applyState(await response.json()); } catch { /* reconnect owns recovery */ }
+    try {
+      const response = await fetch('/api/state', {signal:AbortSignal.timeout(5000)});
+      if (response.ok) applyState(await response.json());
+    } catch { /* reconnect owns recovery */ }
     return false;
   } finally { busy = false; updateControls(); }
 }
@@ -150,6 +225,14 @@ setInterval(() => { if (socket?.readyState === WebSocket.OPEN) socket.send('ping
 
 function openModal(title, wide = false) {
   $('#modal-title').textContent = title; $('#modal-content').replaceChildren(); $('#modal-actions').replaceChildren();
+  $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
+  delete dialog.dataset.returnMode;
+  delete dialog.dataset.specialMode;
+  delete dialog.dataset.rewardMode;
+  delete dialog.dataset.rewardCardId;
+  specialFocus = null;
+  rewardFocus = null;
+  $('#modal-close').disabled = false;
   dialog.classList.toggle('history-view', wide);
   if (!dialog.open) dialog.showModal();
 }
@@ -164,10 +247,34 @@ function confirmAction(title, description, kind) {
   modalButton('Отмена', () => dialog.close());
   modalButton('Подтвердить', async () => { if (await command(kind, {}, expected)) dialog.close(); }, true, true);
 }
-$('#modal-close').onclick = () => dialog.close();
-dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+function chooseReturnMode() {
+  const expected = capture();
+  openModal('Замешать встречу назад');
+  dialog.dataset.returnMode = 'true';
+  $('#modal-content').append(
+    el('p', 'dialog-copy', '+1 день — текущая карта вернётся в основную колоду, которая будет перемешана. День увеличится на 1, затем откроется встреча. Возвращённая карта может выпасть сразу.'),
+    el('p', 'dialog-copy', 'тот же день — сначала откроется следующая карта основной колоды, затем прежняя карта будет замешана в остаток. День и прогресс не изменятся. Если колода пуста, действие отменяется без изменений.'),
+  );
+  const dayHelp = el('p', 'dialog-copy', 'Доступно с дня 4');
+  dayHelp.id = 'return-day-help';
+  $('#modal-content').append(dayHelp);
+  modalButton('+1 день', async () => { if (await command('return', {}, expected)) dialog.close(); }, true, true);
+  const sameDay = modalButton('тот же день', async () => { if (await command('return_same_day', {}, expected)) dialog.close(); }, false, true);
+  sameDay.dataset.minDay = '4';
+  const cancel = modalButton('Отмена', dismissModal);
+  cancel.id = 'return-cancel';
+  updateControls();
+}
+function dismissModal(event) {
+  event?.preventDefault();
+  if (busy && (dialog.dataset.returnMode === 'true' || dialog.dataset.specialMode === 'true' || dialog.dataset.rewardMode)) return;
+  dialog.close();
+}
+$('#modal-close').onclick = dismissModal;
+dialog.addEventListener('cancel', dismissModal);
+dialog.addEventListener('click', event => { if (event.target === dialog) dismissModal(event); });
 $('#next-button').onclick = () => confirmAction('Следующая встреча', 'Текущая карта попадет в историю. День увеличится на 1, и откроется новая встреча.', 'next');
-$('#return-button').onclick = () => confirmAction('Замешать встречу назад', 'Текущая карта вернется в основную колоду, которая будет перемешана. День увеличится на 1. Возвращенная карта может выпасть снова.', 'return');
+$('#return-button').onclick = chooseReturnMode;
 $('#replace-button').onclick = () => confirmAction('Заменить встречу', 'Текущая карта будет сброшена и заменена другой. День останется прежним.', 'replace');
 $('#reset-button').onclick = () => confirmAction('Начать новую игру', 'Текущая партия и ее история будут сброшены для всех участников. Вы вернетесь к выбору тирана.', 'reset');
 document.querySelectorAll('[data-counter]').forEach(button => button.onclick = () => command('counter', {counter:button.dataset.counter,delta:Number(button.dataset.delta)}));
@@ -180,23 +287,168 @@ $('#audio-button').onclick = async () => {
   else { audio.currentTime = 0; try { await audio.play(); updateAudio(); } catch { toast('Не удалось воспроизвести озвучку. Проверьте звук и подключение.'); } }
 };
 audio.onended = updateAudio; audio.onpause = updateAudio; audio.onplay = updateAudio;
+
+function hasReward(cardId) {
+  return snapshot.game.rewards.some(card => card.id === cardId);
+}
+function updateRewardButton(button, cardId, label = null, help = null) {
+  const enabled = hasReward(cardId);
+  const text = enabled ? 'Убрать награду' : 'Добавить награду';
+  button.setAttribute('aria-label', text); button.title = text;
+  button.setAttribute('aria-pressed', String(enabled));
+  button.classList.toggle('reward-remove', enabled);
+  button.replaceChildren(icon(enabled ? 'rewardRemove' : 'rewardAdd'));
+  if (label) label.textContent = text;
+  else button.append(el('span', null, text));
+  if (help) help.textContent = enabled ? 'Убирает карту встречи из наград' : 'Добавляет карту встречи в качестве награды';
+}
+async function setReward(cardId, enabled) {
+  if (busy || !connected) return;
+  $('#modal-status').textContent = ''; $('#modal-status').hidden = true;
+  await command('set_reward', {card_id:cardId, enabled});
+}
+$('#reward-button').onclick = () => {
+  const cardId = snapshot?.game?.current.card.id;
+  if (cardId) setReward(cardId, !hasReward(cardId));
+};
+
+function rememberRewardFocus() {
+  const focused = document.activeElement;
+  const row = focused?.closest('.reward-row');
+  if (row) rewardFocus = {cardId:row.dataset.cardId, action:focused.dataset.rewardAction,
+    index:Array.from(row.parentNode.children).indexOf(row)};
+}
+function renderRewards() {
+  const list = $('#rewards-list');
+  if (!list) return;
+  const cards = [...snapshot.game.rewards].reverse();
+  const signature = JSON.stringify(cards.map(card => card.id));
+  if (list.dataset.cards === signature) return;
+  const scroll = dialog.scrollTop;
+  rememberRewardFocus();
+  list.dataset.cards = signature; list.replaceChildren();
+  if (!cards.length) list.append(el('p', 'muted', 'Пока нет наград'));
+  cards.forEach(card => {
+    const {title, detail} = cardInfo(card);
+    const row = el('div', 'history-row reward-row'); row.dataset.cardId = card.id;
+    const open = el('button', 'reward-open'); open.type = 'button';
+    open.dataset.rewardAction = 'open'; open.dataset.rewardNavigation = 'true';
+    const text = el('span', 'history-text', title); text.append(el('small', null, detail));
+    open.append(text); open.onclick = () => showStoredCard(card, 'rewards');
+    const remove = el('button', 'special-action reward-remove'); remove.type = 'button';
+    remove.dataset.mutation = 'true'; remove.dataset.rewardAction = 'remove'; remove.dataset.action = 'remove';
+    remove.setAttribute('aria-label', `Убрать награду: ${title}`);
+    remove.title = 'Убрать награду'; remove.append(icon('rewardRemove'));
+    remove.onclick = () => setReward(card.id, false);
+    row.append(open, remove); list.append(row);
+  });
+  dialog.scrollTop = scroll;
+}
+function showRewards(restorePosition = false) {
+  if (!snapshot?.game) return;
+  const position = restorePosition && rewardListPosition?.gameId === snapshot.game.id ? rewardListPosition : null;
+  if (!restorePosition) rewardListPosition = null;
+  openModal('Награды'); dialog.dataset.rewardMode = 'list';
+  const list = el('div'); list.id = 'rewards-list'; $('#modal-content').append(list);
+  renderRewards();
+  if (position) {
+    dialog.scrollTop = position.scroll;
+    rewardFocus = {cardId:position.cardId, index:position.index, action:'open'};
+  }
+  updateControls();
+}
+$('#rewards-button').onclick = () => showRewards();
+
+function showStoredCard(card, source) {
+  const {title, detail} = cardInfo(card);
+  const reward = source === 'rewards';
+  if (reward) {
+    const rows = Array.from(dialog.querySelectorAll('.reward-row'));
+    rewardListPosition = {gameId:snapshot.game.id, cardId:card.id,
+      index:rows.findIndex(row => row.dataset.cardId === card.id), scroll:dialog.scrollTop};
+  }
+  openModal(title, true);
+  dialog.dataset.rewardMode = reward ? 'card' : 'history';
+  dialog.dataset.rewardCardId = card.id;
+  const back = el('button', 'back-link', reward ? '← К списку наград' : '← К списку встреч');
+  back.dataset.rewardNavigation = 'true'; back.onclick = reward ? () => showRewards(true) : showHistory;
+  const viewer = el('button', 'flip-card'); viewer.id = reward ? 'reward-card' : 'history-card';
+  viewer.setAttribute('aria-label', reward ? 'Перевернуть карту награды' : 'Перевернуть карту из истории');
+  viewer.setAttribute('aria-pressed', 'false');
+  const inner = el('span', 'flip-inner');
+  ['front','back'].forEach(side => {
+    const image = el('img', 'card-face' + (side === 'back' ? ' card-back' : ''));
+    image.src = card[side]; image.alt = title + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image);
+  });
+  viewer.append(inner); viewer.onclick = () => {
+    viewer.setAttribute('aria-pressed', String(viewer.classList.toggle('flipped')));
+  };
+  $('#modal-content').append(back, viewer, el('p', 'join-help', detail + ' · Нажмите на карту для переворота'));
+  const action = modalButton(reward ? 'Убрать награду' : '', () => setReward(card.id, reward ? false : !hasReward(card.id)), false, true);
+  if (reward) { action.classList.add('reward-remove'); action.prepend(icon('rewardRemove')); }
+  if (!reward) { action.id = 'history-reward-button'; updateRewardButton(action, card.id); }
+  updateControls();
+  dialog.scrollTop = 0; back.focus({preventScroll:true});
+}
 audio.onerror = () => { if (snapshot?.game) { updateAudio(); toast('Аудиофайл недоступен. Остальные функции игры работают.'); } };
 for (const side of ['front','back']) $(`#card-${side}`).onerror = () => toast('Не удалось загрузить изображение карты. Проверьте подключение к ПК.');
 
+function renderSpecialCards() {
+  const list = $('#special-list');
+  if (!list) return;
+  const scroll = dialog.scrollTop;
+  const focused = document.activeElement;
+  if (focused?.classList.contains('special-action')) {
+    specialFocus = {card:focused.closest('.special-row').dataset.cardId, action:focused.dataset.action};
+  }
+  list.replaceChildren();
+  snapshot.game.special_cards.forEach(({card,available,added,removable}) => {
+    const row = el('div','special-row'); row.dataset.cardId = card.id;
+    const {title,detail} = cardInfo(card);
+    const text = el('span','special-copy',title); text.append(el('small',null,detail));
+    const current = snapshot.game.current.card.id === card.id;
+    const reason = current ? 'Текущая карта — убрать нельзя' : removable ? 'В колоде'
+      : !available ? (added ? 'Уже показывалась — отсутствует в колоде' : 'Карта недоступна') : '';
+    if (reason) text.append(el('span','special-status',reason));
+    const actions = el('span','special-actions');
+    const choices = available ? [['shuffle','Замешать в колоду'],['top','Положить сверху']]
+      : [['remove','Убрать из колоды']];
+    choices.forEach(([action, label]) => {
+      const button = el('button','special-action'); button.type = 'button';
+      button.dataset.mutation = 'true'; button.dataset.action = action;
+      button.dataset.unavailable = String(!available && !removable);
+      button.setAttribute('aria-label',`${label}: ${title}`);
+      button.title = !available && !removable ? reason : label;
+      if (!available && !removable) {
+        text.lastChild.id = `special-status-${card.id}`;
+        button.setAttribute('aria-describedby',text.lastChild.id);
+      }
+      button.append(icon(action));
+      button.onclick = async () => {
+        if (busy || !connected) return;
+        $('#modal-status').hidden = true; $('#modal-status').textContent = '';
+        const payload = {add_card_ids:action === 'remove' ? [] : [card.id],
+          remove_card_ids:action === 'remove' ? [card.id] : []};
+        if (action !== 'remove') payload.placement = action;
+        await command('update_specials',payload);
+      };
+      actions.append(button);
+    });
+    row.append(text,actions); list.append(row);
+  });
+  dialog.scrollTop = scroll;
+}
 $('#special-button').onclick = () => {
   if (!snapshot?.game) return;
-  const expected = capture(); openModal('Особые карты');
-  $('#modal-content').append(el('p','muted','Выберите карты, которые игра предписывает замешать в основную колоду.'));
-  snapshot.game.special_cards.forEach(({card,available}) => {
-    const label = el('label','special-row'); const check = el('input'); check.type = 'checkbox'; check.value = card.id; check.disabled = !available;
-    const text = el('span',null,card.name); text.append(el('small',null,card.expansion + (available ? '' : ' · уже добавлена или использована')));
-    label.append(check,text); $('#modal-content').append(label);
+  openModal('Особые карты'); dialog.dataset.specialMode = 'true';
+  const legend = el('div','special-legend');
+  [['shuffle','Замешать'],['top','Положить сверху'],['remove','Убрать']].forEach(([name,label]) => {
+    const item = el('span'); item.append(icon(name),el('span',null,label)); legend.append(item);
   });
-  modalButton('Замешать выбранные', async () => {
-    const ids = [...$('#modal-content').querySelectorAll('input:checked')].map(c => c.value);
-    if (!ids.length) { toast('Сначала выберите хотя бы одну карту.'); return; }
-    if (await command('add_specials', {card_ids:ids}, expected)) dialog.close();
-  },true,true);
+  const list = el('div'); list.id = 'special-list';
+  $('#modal-content').append(legend,
+    el('p','special-help','Действия сохраняются сразу. Добавление сверху и удаление не перемешивают колоду.'),list);
+  renderSpecialCards(); updateControls();
 };
 function showHistory() {
   if (!snapshot?.game) return;
@@ -204,17 +456,10 @@ function showHistory() {
   if (!snapshot.game.history.length) $('#modal-content').append(el('p','muted','Здесь появятся разыгранные, замененные и возвращенные встречи.'));
   [...snapshot.game.history].reverse().forEach(item => {
     const row = el('button','history-row');
-    const text = el('span','history-text',item.card.name); text.append(el('small',null,item.card.expansion));
+    const {title,detail} = cardInfo(item.card);
+    const text = el('span','history-text',title); text.append(el('small',null,detail));
     row.append(el('span','history-day',`День ${item.day}`),text,el('span','history-status',statuses[item.status]));
-    row.onclick = () => {
-      openModal(item.card.name,true);
-      const back = el('button','back-link','← К списку встреч'); back.onclick = showHistory;
-      const viewer = el('button','flip-card'); viewer.id = 'history-card'; viewer.setAttribute('aria-label','Перевернуть карту из истории');
-      const inner = el('span','flip-inner');
-      ['front','back'].forEach(side => { const image = el('img','card-face' + (side === 'back' ? ' card-back' : '')); image.src=item.card[side]; image.alt=item.card.name + (side === 'back' ? ' — оборот' : ' — лицо'); inner.append(image); });
-      viewer.append(inner); viewer.onclick = () => viewer.classList.toggle('flipped');
-      $('#modal-content').append(back,viewer,el('p','join-help',item.card.expansion + ' · Нажмите на карту для переворота'));
-    };
+    row.onclick = () => showStoredCard(item.card, 'history');
     $('#modal-content').append(row);
   });
 }
@@ -245,6 +490,11 @@ $('#join-button').onclick = async () => {
   } catch { loading.textContent = 'Не удалось получить адрес. Проверьте подключение к серверу.'; }
 };
 
+const tyrantPortraits = {
+  marrow:'marrow', duster:'daster', goblin:'goblin_king', drellen:'drellen',
+  mulmesh:'malmesh', gendricks:'gendriks', nom:'nom',
+};
+
 async function loadTyrants() {
   try {
     const response = await fetch('/api/tyrants'); if (!response.ok) throw new Error();
@@ -256,7 +506,10 @@ async function loadTyrants() {
       const days = el('span',null,'Дней: '); days.append(el('b',null,tyrant.days));
       const progress = el('span',null,'Прогресс: '); progress.append(el('b',null,tyrant.progress));
       stats.append(days,progress); description.append(stats);
-      button.append(el('span','tyrant-initial',tyrant.name[0]),description,el('span','selection-dot'));
+      const portrait = el('img','tyrant-portrait');
+      portrait.src = `/system/${tyrantPortraits[tyrant.id]}.png`;
+      portrait.alt = ''; portrait.width = 96; portrait.height = 96;
+      button.append(portrait,description,el('span','selection-dot'));
       button.onclick = () => {
         selectedTyrant = tyrant.id;
         document.querySelectorAll('.tyrant-option').forEach(b => { b.classList.remove('selected'); b.setAttribute('aria-pressed','false'); });
